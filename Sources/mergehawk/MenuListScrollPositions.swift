@@ -36,6 +36,19 @@ final class MenuListScrollPositions {
         offsets[view.tab] = scrollView.contentView.bounds.minY / view.menuScale
     }
 
+    /// A tab that shows its empty state counts as being at the top. In a closed menu the user did not see it.
+    func emptyStateAppeared(in tab: DashboardController.MenuTab) {
+        guard !isMenuClosed else { return }
+        reset(tab)
+    }
+
+    /// Puts a tab at the top the next time its list appears. The list on screen is forgotten, because it can leave
+    /// after this: an empty state appears before the list it replaces leaves.
+    private func reset(_ tab: DashboardController.MenuTab) {
+        offsets[tab] = 0
+        onScreenLists[tab] = nil
+    }
+
     func menuDidClose() {
         for list in onScreenLists.values {
             list.view.map(leave)

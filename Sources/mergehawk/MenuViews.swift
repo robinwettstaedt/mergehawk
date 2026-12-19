@@ -1260,6 +1260,7 @@ private struct NotificationListView: View {
                 GitHubAppRepositoryAccessPrompt(controller: controller)
             } else if controller.visiblePullRequestNotifications.isEmpty {
                 EmptyMenuState(text: "No PR notifications.")
+                    .onAppear { controller.menuListScrollPositions.emptyStateAppeared(in: .notifications) }
             } else {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: list.rowSpacing) {
@@ -1679,12 +1680,14 @@ struct PullRequestListView: View {
         let showsHeadings = PullRequestListSection.showsHeadings(sections)
         if mode == .authored, !hasSourcePullRequests {
             EmptyMenuState(text: emptyText)
+                .onAppear { controller.menuListScrollPositions.emptyStateAppeared(in: tab) }
         } else if !showsHeadings, sections.allSatisfy({ $0.items.isEmpty }) {
             EmptyMenuState(
                 text: controller.selectedPullRequestFilters.subtracting([.all]).isEmpty
                     ? PullRequestListCopy.emptyAuthored
                     : PullRequestListCopy.noFilterMatches
             )
+            .onAppear { controller.menuListScrollPositions.emptyStateAppeared(in: tab) }
         } else {
             rowList(rows(of: sections))
         }

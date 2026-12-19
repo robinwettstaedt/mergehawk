@@ -167,6 +167,107 @@ final class MenuListScrollPositionTests: XCTestCase {
         }
     }
 
+    // MARK: - Empty tabs
+
+    func testAFilterThatMatchesNothingLeavesThePRTabsAtTheTop() throws {
+        let menu = try ScrollMenu(self, requestedDrafts: false)
+        let cases: [(tab: MenuTab, pinned: Set<String>)] = [(.myPRs, []), (.myPRs, ["MINE_3"]), (.reviewRequests, [])]
+        for (tab, pinned) in cases {
+            menu.controller.pinnedPullRequestIds = pinned
+            menu.controller.selectedTab = tab
+            menu.open()
+            try menu.scroll(to: 400)
+
+            menu.filterToNothing(tab)
+            menu.settle()
+            XCTAssertEqual(menu.showsList, tab == .reviewRequests || !pinned.isEmpty, "headings stay, \(tab) \(pinned)")
+            menu.lengthen(tab)
+            menu.settle()
+
+            XCTAssertGreaterThan(try menu.maxOffset(), 400)
+            XCTAssertEqual(try menu.offset(), 0, "\(tab) \(pinned)")
+            menu.close()
+            menu.open()
+            XCTAssertEqual(try menu.offset(), 0, "\(tab) \(pinned) after a reopen")
+            menu.close()
+        }
+    }
+
+    func testNotificationsStartsAtTheTopAfterItWasEmpty() throws {
+        let menu = try ScrollMenu(self)
+        menu.controller.selectedTab = .notifications
+        menu.open()
+        try menu.scroll(to: 400)
+
+        menu.ignoreAllAuthors()
+        menu.settle()
+        XCTAssertFalse(menu.showsList)
+        menu.stopIgnoringAuthors()
+        menu.settle()
+
+        XCTAssertEqual(try menu.offset(), 0)
+    }
+
+    func testAFilterThatLeavesAShorterListKeepsWhereThatListEnded() throws {
+        let menu = try ScrollMenu(self)
+        for tab in [MenuTab.myPRs, .reviewRequests] {
+            menu.controller.selectedTab = tab
+            menu.open()
+            let oldEnd = try menu.maxOffset()
+            try menu.scroll(to: oldEnd)
+
+            menu.shorten(tab)
+            menu.settle()
+            let end = try menu.maxOffset()
+            XCTAssertGreaterThan(end, 100, "\(tab)")
+            XCTAssertLessThan(end, oldEnd - 100, "\(tab)")
+            XCTAssertEqual(try menu.offset(), end, accuracy: 0.5, "\(tab)")
+            menu.lengthen(tab)
+            menu.settle()
+
+            XCTAssertEqual(try menu.offset(), end, accuracy: 0.5, "\(tab)")
+            menu.close()
+        }
+    }
+
+    func testATabBecomingEmptyKeepsTheOtherTabsPositions() throws {
+        let menu = try ScrollMenu(self)
+        menu.controller.selectedTab = .reviewRequests
+        menu.open()
+        try menu.scroll(to: 250)
+        menu.switchTab(to: .notifications)
+        try menu.scroll(to: 900)
+        menu.switchTab(to: .myPRs)
+        try menu.scroll(to: 400)
+
+        menu.filterToNothing(.myPRs)
+        menu.settle()
+        XCTAssertFalse(menu.showsList)
+
+        menu.switchTab(to: .reviewRequests)
+        XCTAssertEqual(try menu.offset(), 250, accuracy: 0.5)
+        menu.switchTab(to: .notifications)
+        XCTAssertEqual(try menu.offset(), 900, accuracy: 0.5)
+    }
+
+    func testATabEmptyOnlyWhileTheMenuIsClosedReopensAtItsOffset() throws {
+        let menu = try ScrollMenu(self)
+        menu.controller.selectedTab = .myPRs
+        menu.open()
+        try menu.scroll(to: 400)
+        menu.statusBar.menuDidClose(NSMenu())
+
+        menu.filterToNothing(.myPRs)
+        menu.settle()
+        XCTAssertFalse(menu.showsList)
+        menu.lengthen(.myPRs)
+        menu.settle()
+        menu.detach()
+
+        menu.open()
+        XCTAssertEqual(try menu.offset(), 400, accuracy: 0.5)
+    }
+
     // MARK: - Content that was never shown
 
     func testContentThatWasNeverPutInAWindowKeepsThePosition() throws {
@@ -267,8 +368,8 @@ private final class ScrollMenu {
     let statusBar: StatusBarController
     private var hosted: OffScreenHost?
 
-    init(_ test: XCTestCase, defaults existing: UserDefaults? = nil) throws {
-        let pullRequests = Self.pullRequests
+    init(_ test: XCTestCase, defaults existing: UserDefaults? = nil, requestedDrafts: Bool = true) throws {
+        let pullRequests = Self.pullRequests(requestedDrafts: requestedDrafts)
         if let existing {
             defaults = existing
         } else {
@@ -352,17 +453,19 @@ private final class ScrollMenu {
 
     // MARK: The list on screen
 
-    func listView() throws -> PullRequestListScrollerStyleView {
+    private var lists: [PullRequestListScrollerStyleView] {
         func find(in view: NSView) -> [PullRequestListScrollerStyleView] {
             ((view as? PullRequestListScrollerStyleView).map { [$0] } ?? []) + view.subviews.flatMap(find)
         }
-        let lists = find(in: try XCTUnwrap(hosted?.window.contentView))
-        XCTAssertEqual(lists.map(\.tab), [controller.selectedTab])
-        return try XCTUnwrap(lists.first)
+        return hosted?.window.contentView.map(find) ?? []
     }
 
+    /// False while the tab shows its empty state.
+    var showsList: Bool { !lists.isEmpty }
+
     private func scrollView() throws -> NSScrollView {
-        try XCTUnwrap(try listView().enclosingScrollView)
+        XCTAssertEqual(lists.map(\.tab), [controller.selectedTab])
+        return try XCTUnwrap(lists.first?.enclosingScrollView)
     }
 
     func offset() throws -> CGFloat { try scrollView().contentView.bounds.minY }
@@ -425,6 +528,25 @@ private final class ScrollMenu {
         }
     }
 
+    /// No authored PR fails its CI. For Requested, build the menu with `requestedDrafts: false`.
+    func filterToNothing(_ tab: DashboardController.MenuTab) {
+        switch tab {
+        case .myPRs: controller.selectedPullRequestFilters = [.ciFailing]
+        case .reviewRequests: controller.selectedReviewRequestFilters = [.draft]
+        case .notifications: XCTFail("Notifications has no filter")
+        }
+    }
+
+    func ignoreAllAuthors() {
+        controller.addIgnoredAccount("nora")
+        controller.addIgnoredAccount("teammate")
+    }
+
+    func stopIgnoringAuthors() {
+        controller.removeIgnoredAccount("nora")
+        controller.removeIgnoredAccount("teammate")
+    }
+
     private func wait(_ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(5)
         while !condition() {
@@ -436,17 +558,23 @@ private final class ScrollMenu {
     // MARK: Fixtures
 
     /// 30 authored and 30 requested PRs. Two thirds of each are drafts, and one authored PR has changes requested.
-    private static let pullRequests: [PullRequest] = (0..<30).flatMap { index in
-        [pullRequest("MINE_\(index)", index, isMine: true), pullRequest("ASKED_\(index)", index, isMine: false)]
+    private static func pullRequests(requestedDrafts: Bool) -> [PullRequest] {
+        (0..<30).flatMap { index in
+            let isDraft = index % 3 != 0
+            return [
+                pullRequest("MINE_\(index)", index, isMine: true, isDraft: isDraft),
+                pullRequest("ASKED_\(index)", index, isMine: false, isDraft: isDraft && requestedDrafts)
+            ]
+        }
     }
 
-    private static func pullRequest(_ id: String, _ index: Int, isMine: Bool) -> PullRequest {
+    private static func pullRequest(_ id: String, _ index: Int, isMine: Bool, isDraft: Bool) -> PullRequest {
         PullRequest(
             id: id, title: id, number: index + 1, url: URL(string: "https://github.com/acme/app/pull/\(index + 1)")!,
             repo: "acme/app", ciState: .passing,
             reviewDecision: isMine && index == 0 ? .changesRequested : .reviewRequired,
             commentCount: 0, reviewCount: 0, reviewRequestKind: isMine ? .none : .direct, isMine: isMine,
-            author: isMine ? "rw" : "teammate", mergeable: .mergeable, draft: index % 3 != 0,
+            author: isMine ? "rw" : "teammate", mergeable: .mergeable, draft: isDraft,
             createdAt: Date(timeIntervalSince1970: TimeInterval(index)),
             updatedAt: Date(timeIntervalSince1970: TimeInterval(index))
         )
