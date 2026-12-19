@@ -1803,6 +1803,11 @@ final class DashboardController: ObservableObject {
             guard !Task.isCancelled, providerGeneration == generation else { return }
             committedSyncState = nextState
             presentation = PublishedPresentation(dashboard: dashboard, notificationHistory: history)
+            // A new row can land below older ones, and the history limit can drop it, so look for the rows themselves.
+            let newNotificationIDs = Set(notifications.map(\.id))
+            if history.contains(where: { newNotificationIDs.contains($0.id) }) {
+                menuListScrollPositions.notificationsArrived()
+            }
             account = dashboard.account
             automaticRefreshDeferral = nil
             refreshErrorMessage = nil

@@ -268,6 +268,142 @@ final class MenuListScrollPositionTests: XCTestCase {
         XCTAssertEqual(try menu.offset(), 400, accuracy: 0.5)
     }
 
+    // MARK: - New in-app notifications
+
+    func testNotificationsOpensAtTheTopWhenNewOnesArrivedWhileTheMenuWasClosed() throws {
+        // The second comment is older than the newest row, so the newest row stays the same.
+        for minutesAfterNewestRow in [1, -30.5] {
+            let menu = try ScrollMenu(self)
+            try menu.scrollAllTabsAndClose()
+            let newestRow = menu.controller.visiblePullRequestNotifications.first?.id
+
+            menu.refresh(addingCommentAt: minutesAfterNewestRow)
+
+            XCTAssertEqual(menu.controller.pullRequestNotificationHistory.count, 81)
+            XCTAssertEqual(
+                menu.controller.visiblePullRequestNotifications.first?.id == newestRow, minutesAfterNewestRow < 0
+            )
+            try menu.assertOffsetsAfterReopening(notifications: 0)
+        }
+    }
+
+    func testNotificationsKeepsItsOffsetWhenARefreshAddsNothing() throws {
+        let menu = try ScrollMenu(self)
+        try menu.scrollAllTabsAndClose()
+
+        menu.refresh()
+
+        XCTAssertEqual(menu.controller.pullRequestNotificationHistory.count, 80)
+        try menu.assertOffsetsAfterReopening(notifications: 900)
+    }
+
+    func testNotificationsKeepsItsOffsetWhenTheHistoryLimitDropsTheOnlyNewOne() throws {
+        let menu = try ScrollMenu(self, historyCount: 100)
+        try menu.scrollAllTabsAndClose()
+
+        menu.refresh(addingCommentAt: -1_000)
+
+        XCTAssertEqual(menu.controller.state.events.count, 1, "the refresh created a notification")
+        XCTAssertFalse(menu.controller.pullRequestNotificationHistory.contains { $0.activityId == "NEW_COMMENT" })
+        try menu.assertOffsetsAfterReopening(notifications: 900)
+    }
+
+    func testNotificationsKeepsItsOffsetWhenTheRefreshCannotStoreItsState() throws {
+        let menu = try ScrollMenu(self)
+        try menu.scrollAllTabsAndClose()
+        menu.storage.fails = true
+
+        menu.refresh(addingCommentAt: 1)
+
+        XCTAssertNotNil(menu.controller.refreshErrorMessage)
+        XCTAssertEqual(menu.controller.pullRequestNotificationHistory.count, 80)
+        try menu.assertOffsetsAfterReopening(notifications: 900)
+    }
+
+    func testSwitchingToNotificationsShowsTheTopWhenNewOnesArrivedOnAnotherTab() throws {
+        let menu = try ScrollMenu(self)
+        menu.controller.selectedTab = .notifications
+        menu.open()
+        try menu.scroll(to: 900)
+        menu.switchTab(to: .myPRs)
+        try menu.scroll(to: 400)
+
+        menu.refresh(addingCommentAt: 1)
+
+        XCTAssertEqual(try menu.offset(), 400, accuracy: 0.5)
+        menu.switchTab(to: .notifications)
+        XCTAssertEqual(try menu.offset(), 0)
+    }
+
+    func testANotificationArrivingWhileTheListIsOnScreenDoesNotResetIt() throws {
+        let menu = try ScrollMenu(self)
+        menu.controller.selectedTab = .notifications
+        menu.open()
+        try menu.scroll(to: 900)
+
+        menu.refresh(addingCommentAt: 1)
+        menu.settle()
+
+        XCTAssertEqual(menu.controller.pullRequestNotificationHistory.count, 81)
+        // The lazy stack may move its own offset by the new row's height to hold the visible rows in place.
+        let offset = try menu.offset()
+        XCTAssertGreaterThan(offset, 800)
+        menu.close()
+        menu.open()
+        XCTAssertEqual(try menu.offset(), offset, accuracy: 0.5)
+    }
+
+    func testAListCreatedAgainInTheClosedMenusOldContentDoesNotCountAsOnScreen() throws {
+        let menu = try ScrollMenu(self)
+        menu.controller.selectedTab = .notifications
+        menu.open()
+        try menu.scroll(to: 900)
+        menu.statusBar.menuDidClose(NSMenu())
+        menu.switchTab(to: .myPRs)
+        menu.settle()
+        menu.switchTab(to: .notifications)
+        menu.settle()
+        XCTAssertTrue(menu.showsList)
+
+        menu.refresh(addingCommentAt: 1)
+        menu.detach()
+
+        menu.open()
+        XCTAssertEqual(try menu.offset(), 0)
+    }
+
+    func testMarkingRowsReadAndLiftingAnIgnoreKeepTheOffset() throws {
+        // Row 0, the newest, is by the ignored account, so lifting the ignore changes the newest row.
+        let menu = try ScrollMenu(self)
+        menu.controller.addIgnoredAccount("nora")
+        try menu.scrollAllTabsAndClose()
+
+        menu.controller.markAllNotificationsRead()
+        menu.controller.removeIgnoredAccount("nora")
+
+        XCTAssertEqual(menu.controller.visiblePullRequestNotifications.first?.id, "ROW_0")
+        try menu.assertOffsetsAfterReopening(notifications: 900)
+    }
+
+    func testAMacOSLocalNotificationClickOpensNotificationsAtTheTop() throws {
+        let menu = try ScrollMenu(self)
+        try menu.scrollAllTabsAndClose()
+        menu.controller.selectedTab = .notifications
+        menu.open()
+        XCTAssertEqual(try menu.offset(), 900, accuracy: 0.5)
+
+        // The click rebuilds the content once itself and once more when the menu opens. The old list leaves between.
+        _ = menu.statusBar.showMenuForTesting(selecting: .notifications)
+        menu.detach()
+        menu.open()
+
+        XCTAssertEqual(try menu.offset(), 0)
+        menu.settle()
+        XCTAssertEqual(try menu.offset(), 0)
+        menu.close()
+        try menu.assertOffsetsAfterReopening(notifications: 0)
+    }
+
     // MARK: - Content that was never shown
 
     func testContentThatWasNeverPutInAWindowKeepsThePosition() throws {
@@ -358,18 +494,28 @@ final class MenuListScrollPositionTests: XCTestCase {
 /// it. The history has 80 rows, one minute apart and unread.
 @MainActor
 private final class ScrollMenu {
+    /// Makes storing a refresh's state fail.
+    final class Storage {
+        struct Failure: Error {}
+
+        var fails = false
+    }
+
     /// Large enough for every menu size, so the menu's scale never depends on the screen.
     private static let availableFrame = CGRect(x: 0, y: 0, width: 2560, height: 1410)
     private static let newestRowDate = Date(timeIntervalSince1970: 1_800_000_000)
 
     let defaults: UserDefaults
     let provider: ReviewTeamGitHubProvider
+    let storage = Storage()
+    private let pullRequests: [PullRequest]
     let controller: DashboardController
     let statusBar: StatusBarController
     private var hosted: OffScreenHost?
 
-    init(_ test: XCTestCase, defaults existing: UserDefaults? = nil, requestedDrafts: Bool = true) throws {
+    init(_ test: XCTestCase, defaults existing: UserDefaults? = nil, requestedDrafts: Bool = true, historyCount: Int = 80) throws {
         let pullRequests = Self.pullRequests(requestedDrafts: requestedDrafts)
+        self.pullRequests = pullRequests
         if let existing {
             defaults = existing
         } else {
@@ -378,7 +524,10 @@ private final class ScrollMenu {
             test.addTeardownBlock { created.removePersistentDomain(forName: suite) }
             defaults = created
         }
-        var store = PreferencesStore(defaults: defaults)
+        var store = PreferencesStore(defaults: defaults, syncStateEncoder: { [storage] in
+            if storage.fails { throw Storage.Failure() }
+            return try JSONEncoder().encode($0)
+        })
         if existing == nil {
             let account = GitHubAccount(login: "rw")
             store.authMethod = .pat
@@ -391,7 +540,7 @@ private final class ScrollMenu {
                 processedActivityByPullRequestID: Dictionary(uniqueKeysWithValues: pullRequests.map {
                     ($0.id, PRActivityDetector.processedActivity(for: $0))
                 }),
-                notificationHistory: (0..<80).map(Self.notification)
+                notificationHistory: (0..<historyCount).map(Self.notification)
             ))
         }
         let provider = ReviewTeamGitHubProvider(result: CompletePullRequestFetchResult(activePullRequests: pullRequests))
@@ -406,7 +555,7 @@ private final class ScrollMenu {
         statusBar = StatusBarController(controller: controller)
         test.addTeardownBlock { @MainActor [self] in detach() }
         wait { provider.fetchCount == 1 && !self.controller.isRefreshing }
-        XCTAssertEqual(controller.pullRequestNotificationHistory.count, 80)
+        XCTAssertEqual(controller.pullRequestNotificationHistory.count, historyCount)
     }
 
     // MARK: Opening and closing
@@ -449,6 +598,33 @@ private final class ScrollMenu {
     func switchTab(to tab: DashboardController.MenuTab) {
         controller.selectedTab = tab
         hosted?.window.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    /// Scrolls Notifications to 900, Authored to 400 and Requested to 250, then closes the menu.
+    func scrollAllTabsAndClose() throws {
+        controller.selectedTab = .notifications
+        open()
+        try scroll(to: 900)
+        switchTab(to: .myPRs)
+        try scroll(to: 400)
+        switchTab(to: .reviewRequests)
+        try scroll(to: 250)
+        close()
+    }
+
+    /// Reopens the menu on each tab after `scrollAllTabsAndClose`. The PR tabs always keep their offsets.
+    func assertOffsetsAfterReopening(
+        notifications: CGFloat, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let offsets: [(tab: DashboardController.MenuTab, offset: CGFloat)] = [
+            (.notifications, notifications), (.myPRs, 400), (.reviewRequests, 250)
+        ]
+        for (tab, offset) in offsets {
+            controller.selectedTab = tab
+            open()
+            XCTAssertEqual(try self.offset(), offset, accuracy: 0.5, "\(tab)", file: file, line: line)
+            close()
+        }
     }
 
     // MARK: The list on screen
@@ -547,6 +723,20 @@ private final class ScrollMenu {
         controller.removeIgnoredAccount("teammate")
     }
 
+    /// Refreshes with the PRs unchanged, or with a new comment on one authored PR, dated in minutes from the newest
+    /// history row.
+    func refresh(addingCommentAt minutes: Double? = nil) {
+        if let minutes {
+            let date = Self.newestRowDate.addingTimeInterval(minutes * 60)
+            provider.result = CompletePullRequestFetchResult(activePullRequests: pullRequests.map {
+                $0.id == "MINE_0" ? Self.pullRequest("MINE_0", 0, isMine: true, isDraft: false, commentedAt: date) : $0
+            })
+        }
+        let count = provider.fetchCount
+        controller.refresh()
+        wait { provider.fetchCount == count + 1 && !controller.isRefreshing }
+    }
+
     private func wait(_ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(5)
         while !condition() {
@@ -568,12 +758,16 @@ private final class ScrollMenu {
         }
     }
 
-    private static func pullRequest(_ id: String, _ index: Int, isMine: Bool, isDraft: Bool) -> PullRequest {
-        PullRequest(
-            id: id, title: id, number: index + 1, url: URL(string: "https://github.com/acme/app/pull/\(index + 1)")!,
-            repo: "acme/app", ciState: .passing,
+    private static func pullRequest(_ id: String, _ index: Int, isMine: Bool, isDraft: Bool, commentedAt: Date? = nil) -> PullRequest {
+        let url = URL(string: "https://github.com/acme/app/pull/\(index + 1)")!
+        let comments = commentedAt.map {
+            [PullRequestCommentActivity(id: "NEW_COMMENT", url: url, author: "reviewer", createdAt: $0, source: .pullRequest)]
+        } ?? []
+        return PullRequest(
+            id: id, title: id, number: index + 1, url: url, repo: "acme/app", ciState: .passing,
             reviewDecision: isMine && index == 0 ? .changesRequested : .reviewRequired,
-            commentCount: 0, reviewCount: 0, reviewRequestKind: isMine ? .none : .direct, isMine: isMine,
+            commentCount: comments.count, recentCommentActivities: comments, reviewCount: 0,
+            reviewRequestKind: isMine ? .none : .direct, isMine: isMine,
             author: isMine ? "rw" : "teammate", mergeable: .mergeable, draft: isDraft,
             createdAt: Date(timeIntervalSince1970: TimeInterval(index)),
             updatedAt: Date(timeIntervalSince1970: TimeInterval(index))

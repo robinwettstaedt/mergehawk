@@ -207,6 +207,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func prepareMenu(selecting tab: DashboardController.MenuTab?) {
         if let tab {
             controller.selectedTab = tab
+            controller.menuListScrollPositions.reset(tab)
         }
         rebuildMenu()
     }

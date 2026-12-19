@@ -42,9 +42,17 @@ final class MenuListScrollPositions {
         reset(tab)
     }
 
+    /// New in-app notifications must not be hidden above the visible rows the next time the list appears. A list on
+    /// screen stays where it is.
+    func notificationsArrived() {
+        guard onScreenLists[.notifications]?.view == nil else { return }
+        reset(.notifications)
+    }
+
     /// Puts a tab at the top the next time its list appears. The list on screen is forgotten, because it can leave
-    /// after this: an empty state appears before the list it replaces leaves.
-    private func reset(_ tab: DashboardController.MenuTab) {
+    /// after this: an empty state appears before the list it replaces leaves, and a macOS local notification click
+    /// resets the tab before the menu content is replaced.
+    func reset(_ tab: DashboardController.MenuTab) {
         offsets[tab] = 0
         onScreenLists[tab] = nil
     }
