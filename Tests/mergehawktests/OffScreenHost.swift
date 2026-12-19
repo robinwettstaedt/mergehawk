@@ -6,18 +6,25 @@ import XCTest
 final class OffScreenHost {
     let window: NSWindow
 
-    init(_ view: NSView) {
+    /// Pass false for `settles` to check the view directly after its first layout, before the run loop runs.
+    init(_ view: NSView, settles: Bool = true) {
         window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView = view
         // SwiftUI buttons only receive synthesized clicks in an ordered-in window; keep it off screen.
         window.setFrameOrigin(CGPoint(x: -20_000, y: -20_000))
         window.orderFrontRegardless()
         view.layoutSubtreeIfNeeded()
-        settle()
+        if settles { settle() }
     }
 
     func close() {
         window.orderOut(nil)
+    }
+
+    /// Takes the view out of its window, as the menu does with content it replaces. `close` leaves it in place.
+    func detach() {
+        window.contentView = nil
+        close()
     }
 
     func settle() {

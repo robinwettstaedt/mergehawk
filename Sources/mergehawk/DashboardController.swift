@@ -259,6 +259,8 @@ final class DashboardController: ObservableObject {
     private var isSectionPruneScheduled = false
     /// Expanded stack groups, shared by both PR tabs and in memory only like collapsed sections.
     @Published private(set) var expandedStackIDs: Set<String> = []
+    /// Not published: a scroll must not redraw the menu.
+    let menuListScrollPositions = MenuListScrollPositions()
     @Published var pinnedPullRequestIds: Set<String> {
         didSet {
             preferencesStore.pinnedPullRequestIds = pinnedPullRequestIds

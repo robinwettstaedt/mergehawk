@@ -1276,7 +1276,9 @@ private struct NotificationListView: View {
                     .padding(.trailing, metrics.prList.trailingPadding)
                     .padding(.top, list.headerBottomPadding + list.topPadding)
                     .padding(.bottom, list.bottomPadding)
-                    .background(PullRequestListScrollerStyle())
+                    .background(PullRequestListScrollerStyle(
+                        positions: controller.menuListScrollPositions, tab: .notifications, menuScale: metrics.scale
+                    ))
                 }
             }
         }
@@ -1708,7 +1710,9 @@ struct PullRequestListView: View {
             // The first row's spacing is taken back here.
             .padding(.top, metrics.prList.topPadding - metrics.prList.sectionSpacing)
             .padding(.bottom, metrics.prList.bottomPadding)
-            .background(PullRequestListScrollerStyle(anchor: scrollAnchor))
+            .background(PullRequestListScrollerStyle(
+                positions: controller.menuListScrollPositions, tab: tab, menuScale: metrics.scale, anchor: scrollAnchor
+            ))
             .backgroundPreferenceValue(PullRequestListRowFramesKey.self) { anchors in
                 GeometryReader { proxy in
                     let _ = scrollAnchor.record(anchors.mapValues { proxy[$0] })

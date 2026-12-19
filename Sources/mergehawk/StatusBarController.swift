@@ -54,6 +54,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
         tooltipController.dismiss()
+        controller.menuListScrollPositions.menuDidClose()
     }
 
     func rebuildMenuForTesting(availableFrame: CGRect? = nil) -> [NSMenuItem] {
@@ -119,6 +120,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func rebuildMenu(availableFrame: CGRect? = nil) {
         updateStatusButton()
         menu.removeAllItems()
+        controller.menuListScrollPositions.menuWasRebuilt()
 
         let item = NSMenuItem()
         item.view = makeMenuContentView(availableFrame: availableFrame)
