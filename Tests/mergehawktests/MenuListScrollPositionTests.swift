@@ -353,6 +353,20 @@ final class MenuListScrollPositionTests: XCTestCase {
         XCTAssertEqual(try menu.offset(), offset, accuracy: 0.5)
     }
 
+    func testTheClosedMenusOldListDoesNotCountAsOnScreen() throws {
+        let menu = try ScrollMenu(self)
+        menu.controller.selectedTab = .notifications
+        menu.open()
+        try menu.scroll(to: 900)
+        menu.statusBar.menuDidClose(NSMenu())
+
+        menu.refresh(addingCommentAt: 1)
+        menu.detach()
+
+        menu.open()
+        XCTAssertEqual(try menu.offset(), 0)
+    }
+
     func testAListCreatedAgainInTheClosedMenusOldContentDoesNotCountAsOnScreen() throws {
         let menu = try ScrollMenu(self)
         menu.controller.selectedTab = .notifications
@@ -413,8 +427,12 @@ final class MenuListScrollPositionTests: XCTestCase {
         try menu.scroll(to: 300)
         menu.close()
 
-        menu.build().layoutSubtreeIfNeeded()
-        menu.settle()
+        let neverShown = menu.build()
+        neverShown.layoutSubtreeIfNeeded()
+        let clipView = try XCTUnwrap(ScrollMenu.lists(in: neverShown).first?.enclosingScrollView).contentView
+        clipView.scroll(to: CGPoint(x: 0, y: 120))
+        XCTAssertEqual(clipView.bounds.minY, 120)
+        menu.statusBar.menuDidClose(NSMenu())
 
         menu.open()
         XCTAssertEqual(try menu.offset(), 300, accuracy: 0.5)
@@ -436,6 +454,25 @@ final class MenuListScrollPositionTests: XCTestCase {
 
         menu.open()
         XCTAssertEqual(try menu.offset(), 300, accuracy: 0.5)
+    }
+
+    func testAListThatChangesInTheClosedMenusOldContentKeepsThePosition() throws {
+        let menu = try ScrollMenu(self)
+        menu.controller.selectedTab = .myPRs
+        menu.open()
+        let end = try menu.maxOffset()
+        try menu.scroll(to: end)
+        menu.statusBar.menuDidClose(NSMenu())
+
+        menu.shorten(.myPRs)
+        menu.settle()
+        XCTAssertLessThan(try menu.offset(), end - 100, "the old content follows the controller")
+        menu.lengthen(.myPRs)
+        menu.settle()
+        menu.detach()
+
+        menu.open()
+        XCTAssertEqual(try menu.offset(), end, accuracy: 0.5)
     }
 
     func testContentHostedAgainStillSavesItsOffset() throws {
@@ -629,11 +666,12 @@ private final class ScrollMenu {
 
     // MARK: The list on screen
 
+    static func lists(in view: NSView) -> [PullRequestListScrollerStyleView] {
+        ((view as? PullRequestListScrollerStyleView).map { [$0] } ?? []) + view.subviews.flatMap(lists)
+    }
+
     private var lists: [PullRequestListScrollerStyleView] {
-        func find(in view: NSView) -> [PullRequestListScrollerStyleView] {
-            ((view as? PullRequestListScrollerStyleView).map { [$0] } ?? []) + view.subviews.flatMap(find)
-        }
-        return hosted?.window.contentView.map(find) ?? []
+        hosted?.window.contentView.map(Self.lists) ?? []
     }
 
     /// False while the tab shows its empty state.
