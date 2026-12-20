@@ -8,6 +8,13 @@ import XCTest
 final class MenuListScrollPositionTests: XCTestCase {
     private typealias MenuTab = DashboardController.MenuTab
 
+    override func setUp() async throws {
+        try await super.setUp()
+        // SwiftPM tests do not run NSApplicationMain. Without this, the first status item or window aborts when no
+        // earlier test has initialized AppKit, as on a fresh CI runner.
+        await MainActor.run { _ = NSApplication.shared }
+    }
+
     // MARK: - Reopening
 
     func testEachTabReopensAtItsOffsetFromTheFirstLayout() throws {
