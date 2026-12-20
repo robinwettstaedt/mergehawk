@@ -11,7 +11,6 @@ APP_BUNDLE_NAME="${APP_NAME%.app}"
 BUNDLE_ID="${BUNDLE_ID:-com.mergehawk.app}"
 APP_EXECUTABLE_NAME="${APP_EXECUTABLE_NAME:-mergehawk}"
 APP_DIR="${APP_DIR:-$ROOT_DIR/.build/$APP_NAME}"
-EXECUTABLE="$ROOT_DIR/.build/arm64-apple-macosx/$CONFIGURATION/mergehawk"
 LAUNCH_ARGUMENTS="${LAUNCH_ARGUMENTS:-}"
 LAUNCH_ENVIRONMENT="${LAUNCH_ENVIRONMENT:-}"
 MARKETING_VERSION="${MARKETING_VERSION:-0.1.0}"
@@ -42,6 +41,9 @@ export CLANG_MODULE_CACHE_PATH="$ROOT_DIR/.build/clang-module-cache"
 export SWIFTPM_CACHE_PATH="$ROOT_DIR/.build/swiftpm-cache"
 swift build --disable-sandbox --product mergehawk ${CONFIGURATION:+--configuration "$CONFIGURATION"} \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks
+# The output folder depends on SwiftPM's build system, so ask for it.
+BIN_DIR="$(swift build --show-bin-path ${CONFIGURATION:+--configuration "$CONFIGURATION"})"
+EXECUTABLE="$BIN_DIR/mergehawk"
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -74,9 +76,13 @@ else
 fi
 
 while IFS= read -r -d '' resource_bundle; do
+  # Swift 6.4 puts the files in the bundle's Contents/Resources, older versions at its top level.
+  if [[ -d "$resource_bundle/Contents/Resources" ]]; then
+    resource_bundle="$resource_bundle/Contents/Resources"
+  fi
   ditto "$resource_bundle" "$APP_DIR/Contents/Resources"
 done < <(
-  find "$ROOT_DIR/.build/arm64-apple-macosx/$CONFIGURATION" \
+  find "$BIN_DIR" \
     -maxdepth 1 \
     -type d \
     -name "mergehawk_*.bundle" \
