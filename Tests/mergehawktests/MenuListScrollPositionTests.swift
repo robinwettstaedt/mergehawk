@@ -598,7 +598,7 @@ private final class ScrollMenu {
         )
         statusBar = StatusBarController(controller: controller)
         test.addTeardownBlock { @MainActor [self] in detach() }
-        wait { provider.fetchCount == 1 && !self.controller.isRefreshing }
+        wait(for: "the first refresh") { provider.fetchCount == 1 && !self.controller.isRefreshing }
         XCTAssertEqual(controller.pullRequestNotificationHistory.count, historyCount)
     }
 
@@ -638,10 +638,9 @@ private final class ScrollMenu {
         hosted?.settle()
     }
 
-    /// Switches the tab up to the new list's first layout.
+    /// Switches the tab up to the new list's first layout. The run loop runs only until that list is on screen.
     func switchTab(to tab: DashboardController.MenuTab) {
-        controller.selectedTab = tab
-        hosted?.window.contentView?.layoutSubtreeIfNeeded()
+        change("the \(tab.rawValue) list", until: { _, new in new > 0 }) { controller.selectedTab = tab }
     }
 
     /// Scrolls Notifications to 900, Authored to 400 and Requested to 250, then closes the menu.
@@ -683,6 +682,18 @@ private final class ScrollMenu {
 
     /// False while the tab shows its empty state.
     var showsList: Bool { !lists.isEmpty }
+
+    /// The height of the selected tab's list after a layout: 0 while the tab shows its empty state, and nil while
+    /// the content in the window still shows another tab's list or is not laid out.
+    private func shownHeight() -> CGFloat? {
+        hosted?.window.contentView?.layoutSubtreeIfNeeded()
+        let lists = lists
+        guard !lists.isEmpty else { return 0 }
+        guard lists.map(\.tab) == [controller.selectedTab], let scrollView = lists[0].enclosingScrollView,
+              scrollView.contentView.bounds.height > 0, let height = scrollView.documentView?.frame.height, height > 0
+        else { return nil }
+        return height
+    }
 
     private func scrollView() throws -> NSScrollView {
         XCTAssertEqual(lists.map(\.tab), [controller.selectedTab])
@@ -732,44 +743,75 @@ private final class ScrollMenu {
 
     // MARK: Changing the lists
 
+    /// Makes a change and waits until the content in the window shows it. SwiftUI can take several run loop passes for
+    /// that. It returns at once when the change is visible, so a check right after still sees the first layout. A menu
+    /// without content in a window has nothing to wait for, but the old content of a closed menu follows the change.
+    private func change(
+        _ expected: String, until isShown: (_ old: CGFloat, _ new: CGFloat) -> Bool, _ apply: () -> Void
+    ) {
+        guard hosted != nil else { return apply() }
+        let old = shownHeight() ?? 0
+        apply()
+        wait(for: expected) { shownHeight().map { isShown(old, $0) } ?? false }
+    }
+
+    /// Both ignore the few points by which a lazy list's estimated height can change on its own.
+    private func shrink(_ apply: () -> Void) {
+        change("a shorter or empty list", until: { old, new in new < old - 100 }, apply)
+    }
+
+    private func grow(_ apply: () -> Void) {
+        change("a longer list", until: { old, new in new > old + 100 }, apply)
+    }
+
     /// Leaves the tab with a list that is shorter but still scrolls.
     func shorten(_ tab: DashboardController.MenuTab) {
-        switch tab {
-        case .myPRs: controller.selectedPullRequestFilters = [.draft]
-        case .reviewRequests: controller.selectedReviewRequestFilters = [.draft]
-        case .notifications: controller.addIgnoredAccount("nora")
+        shrink {
+            switch tab {
+            case .myPRs: controller.selectedPullRequestFilters = [.draft]
+            case .reviewRequests: controller.selectedReviewRequestFilters = [.draft]
+            case .notifications: controller.addIgnoredAccount("nora")
+            }
         }
     }
 
     func lengthen(_ tab: DashboardController.MenuTab) {
-        switch tab {
-        case .myPRs: controller.selectedPullRequestFilters = []
-        case .reviewRequests: controller.selectedReviewRequestFilters = []
-        case .notifications: controller.removeIgnoredAccount("nora")
+        grow {
+            switch tab {
+            case .myPRs: controller.selectedPullRequestFilters = []
+            case .reviewRequests: controller.selectedReviewRequestFilters = []
+            case .notifications: controller.removeIgnoredAccount("nora")
+            }
         }
     }
 
     /// No authored PR fails its CI. For Requested, build the menu with `requestedDrafts: false`.
     func filterToNothing(_ tab: DashboardController.MenuTab) {
-        switch tab {
-        case .myPRs: controller.selectedPullRequestFilters = [.ciFailing]
-        case .reviewRequests: controller.selectedReviewRequestFilters = [.draft]
-        case .notifications: XCTFail("Notifications has no filter")
+        shrink {
+            switch tab {
+            case .myPRs: controller.selectedPullRequestFilters = [.ciFailing]
+            case .reviewRequests: controller.selectedReviewRequestFilters = [.draft]
+            case .notifications: XCTFail("Notifications has no filter")
+            }
         }
     }
 
     func ignoreAllAuthors() {
-        controller.addIgnoredAccount("nora")
-        controller.addIgnoredAccount("teammate")
+        shrink {
+            controller.addIgnoredAccount("nora")
+            controller.addIgnoredAccount("teammate")
+        }
     }
 
     func stopIgnoringAuthors() {
-        controller.removeIgnoredAccount("nora")
-        controller.removeIgnoredAccount("teammate")
+        grow {
+            controller.removeIgnoredAccount("nora")
+            controller.removeIgnoredAccount("teammate")
+        }
     }
 
     /// Refreshes with the PRs unchanged, or with a new comment on one authored PR, dated in minutes from the newest
-    /// history row.
+    /// history row. A Notifications list in the window then shows the new row.
     func refresh(addingCommentAt minutes: Double? = nil) {
         if let minutes {
             let date = Self.newestRowDate.addingTimeInterval(minutes * 60)
@@ -778,14 +820,27 @@ private final class ScrollMenu {
             })
         }
         let count = provider.fetchCount
+        let rows = controller.visiblePullRequestNotifications.count
+        let height = shownHeight() ?? 0
         controller.refresh()
-        wait { provider.fetchCount == count + 1 && !controller.isRefreshing }
+        wait(for: "the refresh") { provider.fetchCount == count + 1 && !controller.isRefreshing }
+        if hosted != nil, controller.selectedTab == .notifications,
+           controller.visiblePullRequestNotifications.count > rows {
+            // A row is taller than 20 points, and the lazy list's estimate is off by less.
+            wait(for: "the new row") { (shownHeight() ?? 0) > height + 20 }
+        }
     }
 
-    private func wait(_ condition: () -> Bool) {
+    /// Runs the run loop in single short passes until the condition holds.
+    private func wait(for expected: String, _ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(5)
         while !condition() {
-            guard Date() < deadline else { return XCTFail("Timed out waiting for the refresh") }
+            guard Date() < deadline else {
+                return XCTFail(
+                    "Timed out waiting for \(expected). Selected: \(controller.selectedTab.rawValue), "
+                        + "lists in the window: \(lists.map(\.tab.rawValue)), height: \(shownHeight() ?? -1)"
+                )
+            }
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
     }
