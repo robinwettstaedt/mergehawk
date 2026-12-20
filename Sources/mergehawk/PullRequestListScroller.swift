@@ -26,12 +26,16 @@ enum PullRequestListScroller {
 /// SwiftUI reset the style to the system preference, for example after the preference changes or when the content
 /// changes size (seen on macOS 15 with the legacy preference), so the view restores it whenever the scroll view's
 /// style changes, the content resizes, or the preference changes. The system setting is never changed.
+/// It also puts the list at its tab's remembered position when the list appears.
 struct PullRequestListScrollerStyle: NSViewRepresentable {
+    let positions: MenuListScrollPositions
+    let tab: DashboardController.MenuTab
+    let menuScale: CGFloat
     /// Also told which scroll view holds the list.
     var anchor: PullRequestListScrollAnchor? = nil
 
     func makeNSView(context: Context) -> PullRequestListScrollerStyleView {
-        PullRequestListScrollerStyleView()
+        PullRequestListScrollerStyleView(positions: positions, tab: tab, menuScale: menuScale)
     }
 
     func updateNSView(_ view: PullRequestListScrollerStyleView, context: Context) {
@@ -46,9 +50,19 @@ final class PullRequestListScrollerStyleView: NSView {
     private weak var observedScrollView: NSScrollView?
     private var isApplying = false
     weak var anchor: PullRequestListScrollAnchor?
+    let tab: DashboardController.MenuTab
+    let menuScale: CGFloat
+    private let positions: MenuListScrollPositions
+    /// Whether the list was put at its position since the view got its window.
+    private var wasShown = false
+    /// True from the first show until the run loop turn ends, so before the first frame and any scroll.
+    private var isAppearing = false
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
+    init(positions: MenuListScrollPositions, tab: DashboardController.MenuTab, menuScale: CGFloat) {
+        self.positions = positions
+        self.tab = tab
+        self.menuScale = menuScale
+        super.init(frame: .zero)
         preferenceObserver = NotificationCenter.default.addObserver(
             forName: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -71,6 +85,32 @@ final class PullRequestListScrollerStyleView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         apply()
+        // The view may have been laid out before it got a window.
+        needsLayout = true
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        guard newWindow == nil else { return }
+        positions.leave(self)
+        wasShown = false
+    }
+
+    /// The position is set here and not earlier, because SwiftUI puts a lazy list back at the top during the layout
+    /// pass that follows `viewDidMoveToWindow`. A lazy list's first height is an estimate that can grow later in that
+    /// pass, so a position near the end is set again until the pass is over.
+    override func layout() {
+        super.layout()
+        guard !wasShown || isAppearing, window != nil, let scrollView = enclosingScrollView,
+              scrollView.contentView.bounds.height > 0,
+              let documentView = scrollView.documentView, documentView.frame.height > 0
+        else { return }
+        if !wasShown {
+            wasShown = true
+            isAppearing = true
+            DispatchQueue.main.async { [weak self] in self?.isAppearing = false }
+        }
+        positions.show(self)
     }
 
     /// The view is the list content's background, so it resizes whenever the list's content does.

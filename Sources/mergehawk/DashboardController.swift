@@ -259,6 +259,8 @@ final class DashboardController: ObservableObject {
     private var isSectionPruneScheduled = false
     /// Expanded stack groups, shared by both PR tabs and in memory only like collapsed sections.
     @Published private(set) var expandedStackIDs: Set<String> = []
+    /// Not published: a scroll must not redraw the menu.
+    let menuListScrollPositions = MenuListScrollPositions()
     @Published var pinnedPullRequestIds: Set<String> {
         didSet {
             preferencesStore.pinnedPullRequestIds = pinnedPullRequestIds
@@ -1801,6 +1803,11 @@ final class DashboardController: ObservableObject {
             guard !Task.isCancelled, providerGeneration == generation else { return }
             committedSyncState = nextState
             presentation = PublishedPresentation(dashboard: dashboard, notificationHistory: history)
+            // A new row can land below older ones, and the history limit can drop it, so look for the rows themselves.
+            let newNotificationIDs = Set(notifications.map(\.id))
+            if history.contains(where: { newNotificationIDs.contains($0.id) }) {
+                menuListScrollPositions.notificationsArrived()
+            }
             account = dashboard.account
             automaticRefreshDeferral = nil
             refreshErrorMessage = nil

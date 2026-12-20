@@ -1260,6 +1260,7 @@ private struct NotificationListView: View {
                 GitHubAppRepositoryAccessPrompt(controller: controller)
             } else if controller.visiblePullRequestNotifications.isEmpty {
                 EmptyMenuState(text: "No PR notifications.")
+                    .onAppear { controller.menuListScrollPositions.emptyStateAppeared(in: .notifications) }
             } else {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: list.rowSpacing) {
@@ -1276,7 +1277,9 @@ private struct NotificationListView: View {
                     .padding(.trailing, metrics.prList.trailingPadding)
                     .padding(.top, list.headerBottomPadding + list.topPadding)
                     .padding(.bottom, list.bottomPadding)
-                    .background(PullRequestListScrollerStyle())
+                    .background(PullRequestListScrollerStyle(
+                        positions: controller.menuListScrollPositions, tab: .notifications, menuScale: metrics.scale
+                    ))
                 }
             }
         }
@@ -1677,12 +1680,14 @@ struct PullRequestListView: View {
         let showsHeadings = PullRequestListSection.showsHeadings(sections)
         if mode == .authored, !hasSourcePullRequests {
             EmptyMenuState(text: emptyText)
+                .onAppear { controller.menuListScrollPositions.emptyStateAppeared(in: tab) }
         } else if !showsHeadings, sections.allSatisfy({ $0.items.isEmpty }) {
             EmptyMenuState(
                 text: controller.selectedPullRequestFilters.subtracting([.all]).isEmpty
                     ? PullRequestListCopy.emptyAuthored
                     : PullRequestListCopy.noFilterMatches
             )
+            .onAppear { controller.menuListScrollPositions.emptyStateAppeared(in: tab) }
         } else {
             rowList(rows(of: sections))
         }
@@ -1708,7 +1713,9 @@ struct PullRequestListView: View {
             // The first row's spacing is taken back here.
             .padding(.top, metrics.prList.topPadding - metrics.prList.sectionSpacing)
             .padding(.bottom, metrics.prList.bottomPadding)
-            .background(PullRequestListScrollerStyle(anchor: scrollAnchor))
+            .background(PullRequestListScrollerStyle(
+                positions: controller.menuListScrollPositions, tab: tab, menuScale: metrics.scale, anchor: scrollAnchor
+            ))
             .backgroundPreferenceValue(PullRequestListRowFramesKey.self) { anchors in
                 GeometryReader { proxy in
                     let _ = scrollAnchor.record(anchors.mapValues { proxy[$0] })
