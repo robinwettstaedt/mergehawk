@@ -2,8 +2,8 @@
 import Foundation
 import XCTest
 
-/// A test-only GitHub GraphQL server for the fetcher. It owns complete fixture data and answers hydration and
-/// continuation queries in whatever page sizes and selections the query text asks for, so the same data serves
+/// A test-only GitHub GraphQL server for the fetcher. It owns complete fixture data and answers hydration,
+/// continuation and activity text queries in whatever page sizes and selections the query text asks for, so the same data serves
 /// every query shape the fetcher sends.
 ///
 /// Every connection pages as `last: N, before: cursor` with the newest item last. A cursor is
@@ -102,6 +102,25 @@ final class GitHubFixtureServer: @unchecked Sendable {
         }
     }
 
+    /// Edits a comment or review. GitHub also changes `updatedAt` then.
+    func editText(id: String, bodyHTML: String, updatedAt: String) {
+        func edit(_ items: inout [[String: Any]]) {
+            for index in items.indices where items[index]["id"] as? String == id {
+                items[index]["bodyHTML"] = bodyHTML
+                items[index]["updatedAt"] = updatedAt
+            }
+        }
+        lock.withLock {
+            for prIndex in pullRequests.indices {
+                edit(&pullRequests[prIndex].connections["comments", default: []])
+                edit(&pullRequests[prIndex].connections["reviews", default: []])
+                for threadIndex in pullRequests[prIndex].threads.indices {
+                    edit(&pullRequests[prIndex].threads[threadIndex].comments)
+                }
+            }
+        }
+    }
+
     func deleteThreadComment(threadID: String, commentID: String) {
         lock.withLock {
             for prIndex in pullRequests.indices {
@@ -121,7 +140,7 @@ final class GitHubFixtureServer: @unchecked Sendable {
         try respond(query: query, variables: variables)
     }
 
-    /// Answers one hydration or continuation query. `read` and URL protocol stubs both answer through it.
+    /// Answers one hydration, continuation or activity text query. `read` and URL protocol stubs both answer through it.
     func respond(query: String, variables: [String: GitHubQueryValue]) throws -> Data {
         let request = Request(query: query, variables: variables)
         lock.withLock { storedRequests.append(request) }
@@ -134,8 +153,12 @@ final class GitHubFixtureServer: @unchecked Sendable {
                 if query.contains("query ContinuePullRequestConnections") {
                     return try answerContinuations(query: query, variables: variables)
                 }
+                if query.contains("query ActivityText") {
+                    return try answerActivityText(variables: variables)
+                }
                 throw UnknownShape(description: "query \(query)")
             }
+            if !query.contains("bodyHTML") { response = Self.withoutText(response) as! [String: Any] }
             afterQuery?(request, &response)
             return try JSONSerialization.data(withJSONObject: response)
         } catch let error as UnknownShape {
@@ -218,6 +241,39 @@ final class GitHubFixtureServer: @unchecked Sendable {
         var response: [String: Any] = ["data": ["nodes": nodes]]
         if !errors.isEmpty { response["errors"] = errors }
         return response
+    }
+
+    // MARK: Activity text
+
+    private func answerActivityText(variables: [String: GitHubQueryValue]) throws -> [String: Any] {
+        guard case .strings(let ids) = variables["ids"] else { throw UnknownShape(description: "activity text ids") }
+        var activity: [[String: Any]] = []
+        for pullRequest in pullRequests {
+            activity += pullRequest.connections["comments"] ?? []
+            activity += pullRequest.connections["reviews"] ?? []
+            for thread in pullRequest.threads { activity += thread.comments }
+        }
+        var nodes: [Any] = []
+        var errors: [[String: Any]] = []
+        for (index, id) in ids.enumerated() {
+            if let item = activity.first(where: { $0["id"] as? String == id }) {
+                nodes.append(item.filter { ["id", "updatedAt", "bodyHTML", "bodyText"].contains($0.key) })
+            } else {
+                nodes.append(NSNull())
+                errors.append(["type": "NOT_FOUND", "path": ["nodes", index], "message": "Not Found"])
+            }
+        }
+        var response: [String: Any] = ["data": ["nodes": nodes]]
+        if !errors.isEmpty { response["errors"] = errors }
+        return response
+    }
+
+    /// Text the query doesn't select stays out of the response.
+    private static func withoutText(_ value: Any) -> Any {
+        if let object = value as? [String: Any] {
+            return object.filter { !["bodyHTML", "bodyText"].contains($0.key) }.mapValues(withoutText)
+        }
+        return (value as? [Any])?.map(withoutText) ?? value
     }
 
     // MARK: Continuations

@@ -17,12 +17,14 @@ struct GitHubReadOrder: Comparable, Hashable, Sendable {
         case knownHydration
         case newHydration
         case continuation
+        case activityText
 
         static func < (lhs: Phase, rhs: Phase) -> Bool { lhs.rawValue < rhs.rawValue }
     }
 
     let phase: Phase
-    /// The batch index within the phase. For continuation, ordered by hydration batch, then by batch in its round.
+    /// The batch index within the phase. For continuation and activity text, ordered by hydration batch, then by
+    /// batch in its round.
     let index: Int
 
     init(_ phase: Phase, _ index: Int = 0) {

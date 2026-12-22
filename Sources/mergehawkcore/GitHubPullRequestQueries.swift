@@ -14,28 +14,39 @@ enum GitHubPullRequestQueries {
     /// Continuation batches one hydration batch sends together in one round. Independent of the read limiter's
     /// capacity, so a refresh's rounds don't change with it.
     static let continuationRoundWidth = 4
+    static let activityTextBatchSize = 100
 
     static let pageInfoFields = "pageInfo { startCursor endCursor hasPreviousPage hasNextPage }"
 
-    /// Node selections shared by hydration and every continuation of the same connection.
-    static let conversationCommentFields =
-        "id url createdAt publishedAt updatedAt bodyHTML viewerDidAuthor author { login __typename }"
-    static let inlineCommentFields =
-        "id url createdAt publishedAt updatedAt bodyHTML state viewerDidAuthor author { login __typename } pullRequestReview { id }"
-    static let fullReviewFields =
-        "id url state submittedAt updatedAt bodyHTML bodyText viewerDidAuthor author { login __typename }"
+    /// Node selections shared by hydration and every continuation of the same connection. GitHub takes much longer
+    /// to answer with text than without it.
+    static func conversationCommentFields(withText: Bool) -> String {
+        "id url createdAt publishedAt updatedAt \(withText ? "bodyHTML " : "")viewerDidAuthor author { login __typename }"
+    }
+    static func inlineCommentFields(withText: Bool) -> String {
+        "id url createdAt publishedAt updatedAt \(withText ? "bodyHTML " : "")state viewerDidAuthor author { login __typename } pullRequestReview { id }"
+    }
+    static func fullReviewFields(withText: Bool) -> String {
+        "id url state submittedAt updatedAt \(withText ? "bodyHTML bodyText " : "")viewerDidAuthor author { login __typename }"
+    }
     /// Latest opinionated reviews only decide changes requested and unknown review data, so they carry no summary content.
     static let opinionatedReviewFields = "id url state submittedAt viewerDidAuthor author { login __typename }"
 
-    static let conversationCommentConnectionFields = "totalCount \(pageInfoFields) nodes { \(conversationCommentFields) }"
-    static let inlineCommentConnectionFields = "totalCount \(pageInfoFields) nodes { \(inlineCommentFields) }"
-    static let fullReviewConnectionFields = "totalCount \(pageInfoFields) nodes { \(fullReviewFields) }"
+    static func conversationCommentConnectionFields(withText: Bool) -> String {
+        "totalCount \(pageInfoFields) nodes { \(conversationCommentFields(withText: withText)) }"
+    }
+    static func inlineCommentConnectionFields(withText: Bool) -> String {
+        "totalCount \(pageInfoFields) nodes { \(inlineCommentFields(withText: withText)) }"
+    }
+    static func fullReviewConnectionFields(withText: Bool) -> String {
+        "totalCount \(pageInfoFields) nodes { \(fullReviewFields(withText: withText)) }"
+    }
     static let opinionatedReviewConnectionFields = "totalCount \(pageInfoFields) nodes { \(opinionatedReviewFields) }"
     /// Threads carry identity and state only. Each thread's comments are read through the continuation queue,
     /// because nested comment connections would multiply the PR read's cost.
     static let reviewThreadNodeFields = "id isResolved viewerCanResolve"
 
-    static let completeNodeFields = """
+    static func completeNodeFields(withText: Bool) -> String { """
       id
       title
       number
@@ -54,8 +65,8 @@ enum GitHubPullRequestQueries {
       author { login avatarUrl(size: 64) __typename }
       repository { nameWithOwner isArchived }
       stack { id }
-      comments(last: 10) { \(conversationCommentConnectionFields) }
-      reviews(last: 10) { \(fullReviewConnectionFields) }
+      comments(last: 10) { \(conversationCommentConnectionFields(withText: withText)) }
+      reviews(last: 10) { \(fullReviewConnectionFields(withText: withText)) }
       latestOpinionatedReviews(last: 20) { \(opinionatedReviewConnectionFields) }
       reviewThreads(last: 100) { totalCount \(pageInfoFields) nodes { \(reviewThreadNodeFields) } }
       assignees(last: 20) {
@@ -75,14 +86,25 @@ enum GitHubPullRequestQueries {
           }
         }
       }
-    """
+    """ }
 
-    static let hydration = """
+    static func hydration(withText: Bool) -> String { """
       query CompletePullRequests($ids: [ID!]!) {
         nodes(ids: $ids) {
           ... on PullRequest {
-            \(completeNodeFields)
+            \(completeNodeFields(withText: withText))
           }
+        }
+      }
+    """ }
+
+    /// The text of comments and reviews that were read without it.
+    static let activityText = """
+      query ActivityText($ids: [ID!]!) {
+        nodes(ids: $ids) {
+          ... on IssueComment { id updatedAt bodyHTML }
+          ... on PullRequestReviewComment { id updatedAt bodyHTML }
+          ... on PullRequestReview { id updatedAt bodyHTML bodyText }
         }
       }
     """

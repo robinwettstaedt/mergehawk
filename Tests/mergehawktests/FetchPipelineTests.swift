@@ -146,7 +146,7 @@ final class FetchPipelineTests: XCTestCase {
         }
         XCTAssertEqual(failing.metrics.requestCount, 1)
 
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("title"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("title"))
         let continuationQuery = try XCTUnwrap(fixtures[2].1.queries.last)
         XCTAssertFalse(continuationQuery.contains("title"))
         XCTAssertFalse(continuationQuery.contains("statusCheckRollup"))

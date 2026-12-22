@@ -170,22 +170,22 @@ final class GitHubRequestTests: XCTestCase {
     }
 
     func testQueryUsesDirectCIAndNoCommitHistory() {
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("statusCheckRollup"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("headRefOid"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("reviewDecision"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("repository { nameWithOwner isArchived }"))
-        XCTAssertFalse(GitHubPullRequestQueries.hydration.contains("commits("))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("pageInfo"))
-        XCTAssertFalse(GitHubPullRequestQueries.hydration.contains("author { id"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("author { login avatarUrl(size: 64) __typename }"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("statusCheckRollup"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("headRefOid"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("reviewDecision"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("repository { nameWithOwner isArchived }"))
+        XCTAssertFalse(GitHubPullRequestQueries.hydration(withText: true).contains("commits("))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("pageInfo"))
+        XCTAssertFalse(GitHubPullRequestQueries.hydration(withText: true).contains("author { id"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("author { login avatarUrl(size: 64) __typename }"))
         // Comments, reviews and latest opinionated reviews carry actors. Review threads select no comments here.
-        XCTAssertEqual(GitHubPullRequestQueries.hydration.components(separatedBy: "author { login __typename }").count - 1, 3)
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("assignees(last: 20)"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("nodes { id login avatarUrl(size: 64) }"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("... on User { id login }"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("... on Team { id slug"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("nodes { id url createdAt"))
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("nodes { id url state submittedAt"))
+        XCTAssertEqual(GitHubPullRequestQueries.hydration(withText: true).components(separatedBy: "author { login __typename }").count - 1, 3)
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("assignees(last: 20)"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("nodes { id login avatarUrl(size: 64) }"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("... on User { id login }"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("... on Team { id slug"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("nodes { id url createdAt"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("nodes { id url state submittedAt"))
     }
 
     func testHTTP200GraphQLRateLimitPreservesResetHeader() async throws {
