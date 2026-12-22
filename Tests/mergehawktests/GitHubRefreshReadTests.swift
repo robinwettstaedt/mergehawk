@@ -60,6 +60,91 @@ final class GitHubRefreshReadTests: XCTestCase {
         XCTAssertLessThan(newStart, knownEnd)
     }
 
+    func testAHydrationBatchReadsItsCommentsWhileDiscoveryAndAnotherBatchAreStillInFlight() async throws {
+        let known = Self.identities(20, lane: .authored)
+        let transport = RefreshReadTransport(known: known, lanes: [.authored: known], threadsPerPullRequest: 1)
+        let slowBatch = GitHubQueryValue.strings(known.suffix(10).map(\.id))
+        let probe = ConcurrentReadProbe(
+            gate: { $0.query.contains("DiscoverPullRequests") || $0.variables["ids"] == slowBatch },
+            handler: transport.read
+        )
+
+        let refresh = Task { try await probe.fetcher().readRefresh(login: "rw", known: known, reusableViewerTeams: []) }
+        await waitForCondition {
+            probe.events.contains { event in event.kind == .end && event.request.aliases.contains { $0.id == "PR_000_T0" } }
+        }
+        XCTAssertEqual(probe.gatedRequests.count, 2)
+        probe.openGate()
+        let read = try await refresh.value
+
+        XCTAssertEqual(read.pullRequests.map(\.pullRequest.commentActivityCount), Array(repeating: 1, count: 20))
+    }
+
+    func testCommentReadFailuresInTwoBatchesReportTheEarlierBatchForAnyArrivalOrder() async throws {
+        for earlierArrivesFirst in [true, false] {
+            let error = try await Self.errorOfTwoCommentReads(earlierArrivesFirst: earlierArrivesFirst) { isEarlier in
+                throw GitHubReadError.incompleteCoverage(isEarlier ? "earlier" : "later")
+            }
+            XCTAssertEqual(error, .incompleteCoverage("earlier"), "earlier arrives first: \(earlierArrivesFirst)")
+        }
+    }
+
+    func testAPageThatFailsToMergeIsReportedEvenWhenAnotherBatchFailedFirst() async throws {
+        for earlierArrivesFirst in [true, false] {
+            let error = try await Self.errorOfTwoCommentReads(earlierArrivesFirst: earlierArrivesFirst) { isEarlier in
+                guard isEarlier else {
+                    return Fixtures.json(["data": NSNull(), "errors": [["type": "INTERNAL", "message": "Something went wrong"]]])
+                }
+                // Every page says older comments exist but gives no cursor for them, which only merging notices.
+                var data: [String: Any] = [:]
+                for index in 0..<10 {
+                    var page = Fixtures.connection(total: 2, nodes: [Fixtures.comment("C\(index)")], previous: "older")
+                    var pageInfo = page["pageInfo"] as! [String: Any]
+                    pageInfo["startCursor"] = NSNull()
+                    page["pageInfo"] = pageInfo
+                    data["c\(index)"] = ["comments": page]
+                }
+                return Fixtures.json(["data": data])
+            }
+            XCTAssertEqual(error, .invalidPayload, "earlier arrives first: \(earlierArrivesFirst)")
+        }
+    }
+
+    /// Runs a refresh of two hydration batches whose comment reads are both on the wire, answers them with
+    /// `respond` in the given order, and returns the error that ends the refresh.
+    private static func errorOfTwoCommentReads(
+        earlierArrivesFirst: Bool,
+        respond: @escaping @Sendable (_ isEarlierBatch: Bool) throws -> Data
+    ) async throws -> GitHubReadError? {
+        let known = identities(20, lane: .authored)
+        let transport = RefreshReadTransport(known: known, lanes: [.authored: known], threadsPerPullRequest: 1)
+        @Sendable func isEarlier(_ request: GitHubFixtureServer.Request) -> Bool {
+            request.aliases.contains { $0.id == "PR_000_T0" }
+        }
+        let probe = ConcurrentReadProbe(gate: { !$0.aliases.isEmpty }) { query, variables in
+            let request = GitHubFixtureServer.Request(query: query, variables: variables)
+            guard request.aliases.isEmpty else { return try respond(isEarlier(request)) }
+            return try await transport.read(query: query, variables: variables)
+        }
+        let limiter = GitHubReadLimiter()
+        let refresh = Task {
+            try await probe.fetcher(limiter: limiter).readRefresh(login: "rw", known: known, reusableViewerTeams: [])
+        }
+        await waitForCondition { probe.gatedRequests.count == 2 && probe.inFlight == 2 }
+        probe.release { isEarlier($0) == earlierArrivesFirst }
+        await waitForCondition { limiter.isStopped && probe.inFlight == 1 }
+        // The first failure is recorded before the second response arrives.
+        try await Task.sleep(for: .milliseconds(20))
+        probe.openGate()
+        do {
+            _ = try await refresh.value
+            XCTFail("Expected the comment reads to fail the refresh")
+            return nil
+        } catch {
+            return error as? GitHubReadError
+        }
+    }
+
     func testDiscoveryReadsWaitForOnlyOnePermitBehindAQueueOfKnownBatches() async throws {
         // 150 known PRs make 15 hydration batches. Discovery reads two pages: the lanes' first pages and one search page.
         let known = Self.identities(150, lane: .authored)
@@ -304,13 +389,17 @@ private struct RefreshReadTransport: Sendable {
     init(
         known: [DiscoveredPullRequest],
         lanes: [GitHubDiscoveryLane: [DiscoveredPullRequest]],
+        threadsPerPullRequest: Int = 0,
         afterQuery: ((GitHubFixtureServer.Request, inout [String: Any]) -> Void)? = nil
     ) {
         let ids = Set(known.map(\.id) + lanes.values.flatMap { $0.map(\.id) })
             .filter { !$0.hasPrefix("GONE") }
         server = GitHubFixtureServer(
             pullRequests: ids.sorted().map { id in
-                GitHubPaginationTests.pullRequest(
+                if threadsPerPullRequest > 0 {
+                    return GitHubPaginationTests.threadedPullRequest(id, threads: threadsPerPullRequest)
+                }
+                return GitHubPaginationTests.pullRequest(
                     id: id,
                     comments: GitHubPaginationTests.connection(total: 1, nodes: [GitHubPaginationTests.comment("\(id)_C0")])
                 )

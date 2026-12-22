@@ -585,7 +585,9 @@ struct GitHubPullRequestFetcher: Sendable {
 
     /// Runs `jobs` concurrently and returns their results in job order. A failing job records its error at its
     /// order in the limiter, which stops the refresh's other reads. The call then throws the limiter's chosen
-    /// failure, which may come from a nested call sharing the limiter, wrapped as `RecordedReadFailure`.
+    /// failure, which may come from another call sharing the limiter, wrapped as `RecordedReadFailure`. When only
+    /// jobs outside this call failed, it returns its results, so the caller still checks responses that arrived and
+    /// the reported failure doesn't depend on which one arrived first.
     private func runConcurrently<T: Sendable>(
         _ jobs: [(GitHubReadOrder, @Sendable () async throws -> T)]
     ) async throws -> [T] {
@@ -610,8 +612,10 @@ struct GitHubPullRequestFetcher: Sendable {
             }
             return results
         }
-        if let failure = limiter.failure() { throw RecordedReadFailure(error: failure) }
-        return results.map { $0! }
+        let values = results.compactMap { $0 }
+        // A job without a value recorded its failure.
+        if values.count < jobs.count { throw RecordedReadFailure(error: limiter.failure()!) }
+        return values
     }
 
     /// The failure `runConcurrently` chose, already recorded in the limiter.
