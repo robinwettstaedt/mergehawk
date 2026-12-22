@@ -13,7 +13,7 @@ enum GitHubReadPriority: Sendable {
 /// stopped, waiting and later callers throw `GitHubReadStopped` without running their operation, while operations
 /// already holding a permit finish.
 final class GitHubReadLimiter: @unchecked Sendable {
-    static let defaultCapacity = 4
+    static let defaultCapacity = 8
 
     private struct Waiter {
         let id: Int

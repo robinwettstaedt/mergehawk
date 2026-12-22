@@ -5,13 +5,14 @@ enum GitHubPullRequestQueries {
     /// A thread-comment read without a cursor takes the thread's newest comments only. Older ones page at
     /// `continuationPageSize`.
     static let threadCommentFirstReadPageSize = 10
-    static let hydrationBatchSize = 20
+    /// Small batches answer faster and run side by side. Every batch of up to 20 PRs costs the same 1 point.
+    static let hydrationBatchSize = 10
     static let continuationBatchSize = 20
     /// Thread-comment reads without a cursor batch on their own. Each returns at most
     /// `threadCommentFirstReadPageSize` comments, so a full batch stays small.
     static let threadCommentFirstReadBatchSize = 100
-    /// Continuation batches sent together in one round. Independent of the read limiter's capacity, so a
-    /// refresh's rounds don't change with it.
+    /// Continuation batches one hydration batch sends together in one round. Independent of the read limiter's
+    /// capacity, so a refresh's rounds don't change with it.
     static let continuationRoundWidth = 4
 
     static let pageInfoFields = "pageInfo { startCursor endCursor hasPreviousPage hasNextPage }"
@@ -86,6 +87,7 @@ enum GitHubPullRequestQueries {
       }
     """
 
+    /// Only used when a lane in `discoveryPage` has more than 1,000 results.
     static let discoveryBounds = """
       query DiscoveryBounds(
         $authoredOldest: String!, $authoredNewest: String!,

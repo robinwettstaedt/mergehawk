@@ -689,17 +689,12 @@ private final class BudgetOrderRecorder: @unchecked Sendable {
         }
         var data: [String: Any] = [:]
         for lane in GitHubDiscoveryLane.allCases {
-            if query.contains("DiscoveryBounds") {
-                data["\(lane.rawValue)Oldest"] = ["nodes": []]
-                data["\(lane.rawValue)Newest"] = ["nodes": []]
-            } else {
-                data[lane.rawValue] = [
-                    "issueCount": 0, "nodes": [],
-                    "pageInfo": [
-                        "startCursor": NSNull(), "endCursor": NSNull(), "hasPreviousPage": false, "hasNextPage": false
-                    ]
+            data[lane.rawValue] = [
+                "issueCount": 0, "nodes": [],
+                "pageInfo": [
+                    "startCursor": NSNull(), "endCursor": NSNull(), "hasPreviousPage": false, "hasNextPage": false
                 ]
-            }
+            ]
         }
         return respond(["data": data], request, headers: headers)
     }

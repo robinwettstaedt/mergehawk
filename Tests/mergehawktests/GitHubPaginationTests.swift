@@ -782,7 +782,7 @@ final class GitHubPaginationTests: XCTestCase {
         XCTAssertEqual(prepared.events.map(\.event.activityId), ["C12"])
     }
 
-    func testHydrationAndContinuationBatchesStayBoundedAtTwenty() async throws {
+    func testHydrationBatchesStayBoundedAndReadTheirOwnContinuations() async throws {
         let discoveries = (0..<21).map { Self.discovery(id: "PR_\($0)") }
         let transport = HydrationTransport { query, variables in
             if query.contains("CompletePullRequests") {
@@ -815,8 +815,8 @@ final class GitHubPaginationTests: XCTestCase {
         let hydrated = try await Self.fetcher(transport).hydrate(discoveries, login: "rw")
 
         XCTAssertEqual(hydrated.count, 21)
-        XCTAssertEqual(transport.queries.filter { $0.contains("CompletePullRequests") }.count, 2)
-        XCTAssertEqual(transport.queries.filter { $0.contains("ContinuePullRequestConnections") }.count, 2)
+        XCTAssertEqual(transport.queries.filter { $0.contains("CompletePullRequests") }.count, 3)
+        XCTAssertEqual(transport.queries.filter { $0.contains("ContinuePullRequestConnections") }.count, 3)
     }
 
     func testPartialHydrationRetainsSuccessfulSiblingAndRetriesOnlyFailedID() async throws {
@@ -1350,24 +1350,26 @@ final class GitHubPaginationTests: XCTestCase {
         XCTAssertEqual(Set(pullRequest.recentCommentActivities.map(\.id)), Set((0..<250).map { "PR_1_T0_C\($0)" }))
     }
 
-    func testTwentyPullRequestsWithFiveThreadsEachReadAllFirstCommentsInOneQuery() async throws {
-        let ids = (0..<20).map { String(format: "PR_%02d", $0) }
-        let server = GitHubFixtureServer(pullRequests: ids.map { Self.threadedPullRequest($0, threads: 5) })
+    func testTenPullRequestsWithTenThreadsEachReadAllFirstCommentsInOneQuery() async throws {
+        let ids = (0..<10).map { String(format: "PR_%02d", $0) }
+        let server = GitHubFixtureServer(pullRequests: ids.map { Self.threadedPullRequest($0, threads: 10) })
 
         let hydrated = try await server.fetcher.hydrate(ids.map { Self.discovery(id: $0) }, login: "rw")
 
         XCTAssertEqual(server.queries.filter { $0.contains("CompletePullRequests") }.count, 1)
         XCTAssertEqual(server.requests.compactMap(\.batchShape), ["first reads: 100"])
-        XCTAssertEqual(hydrated.map(\.pullRequest.commentActivityCount), Array(repeating: 5, count: 20))
+        XCTAssertEqual(hydrated.map(\.pullRequest.commentActivityCount), Array(repeating: 10, count: 10))
     }
 
-    func testFiftyPullRequestsSplitFirstReadsAndOtherEntriesAtTheirOwnCaps() async throws {
-        let ids = (0..<50).map { String(format: "PR_%02d", $0) }
-        // The first 25 PRs have 11 top-level comments, so each also queues an older comments page.
+    func testOneBatchSplitsFirstReadsAndOtherEntriesAtTheirOwnCaps() async throws {
+        let ids = (0..<10).map { String(format: "PR_%02d", $0) }
+        // Every PR also queues an older comments page and an older reviews page, and the first 5 an older assignees page.
         let pullRequests = ids.enumerated().map { index, id in
-            var node = Self.threadedPullRequest(id, threads: 5)
-            if index < 25 {
-                node["comments"] = Self.connection(total: 11, nodes: (0..<11).map { Self.comment("\(id)_C\($0)") })
+            var node = Self.threadedPullRequest(id, threads: 25)
+            node["comments"] = Self.connection(total: 11, nodes: (0..<11).map { Self.comment("\(id)_C\($0)") })
+            node["reviews"] = Self.connection(total: 11, nodes: (0..<11).map { Self.review("\(id)_R\($0)", state: "COMMENTED") })
+            if index < 5 {
+                node["assignees"] = Self.connection(total: 21, nodes: (0..<21).map { Self.user("\(id)_A\($0)") })
             }
             return node
         }
@@ -1375,7 +1377,7 @@ final class GitHubPaginationTests: XCTestCase {
 
         let hydrated = try await server.fetcher.hydrate(ids.map { Self.discovery(id: $0) }, login: "rw")
 
-        XCTAssertEqual(server.queries.filter { $0.contains("CompletePullRequests") }.count, 3)
+        XCTAssertEqual(server.queries.filter { $0.contains("CompletePullRequests") }.count, 1)
         let shapes = server.requests.compactMap(\.batchShape)
         assertRequestRounds(
             shapes,
@@ -1392,7 +1394,7 @@ final class GitHubPaginationTests: XCTestCase {
         }
         XCTAssertEqual(
             hydrated.map(\.pullRequest.commentActivityCount),
-            Array(repeating: 16, count: 25) + Array(repeating: 5, count: 25)
+            Array(repeating: 36, count: 10)
         )
     }
 

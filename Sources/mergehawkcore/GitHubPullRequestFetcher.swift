@@ -71,7 +71,7 @@ struct GitHubPullRequestFetcher: Sendable {
         }
     }
 
-    /// One position of a hydration batch after its retries, before it is stored.
+    /// One position of a hydration batch after its retries.
     private enum HydrationOutcome: Sendable {
         /// A node with the older pages of its connections, checked where it was read.
         case node(GitHubCompletePullRequestPayload, continuations: [Continuation])
@@ -81,8 +81,12 @@ struct GitHubPullRequestFetcher: Sendable {
         case refused([GitHubGraphQLErrorPayload])
     }
 
-    /// A hydration batch's outcomes with the PR ID each belongs to, in batch position order.
-    private typealias HydrationBatch = [(id: String, outcome: HydrationOutcome)]
+    /// A hydration batch with every page of its PRs read. Each PR is in exactly one of the three.
+    private struct HydrationBatch: Sendable {
+        var accumulators: [String: HydrationAccumulator] = [:]
+        var missingIDs = Set<String>()
+        var refusals: [(id: String, errors: [GitHubGraphQLErrorPayload])] = []
+    }
 
     private struct HydrationData: Decodable {
         let nodes: [GitHubCompletePullRequestPayload?]
@@ -141,9 +145,8 @@ struct GitHubPullRequestFetcher: Sendable {
         let attempt: Int
     }
 
-    private struct HydrationAccumulator {
+    private struct HydrationAccumulator: Sendable {
         let payload: GitHubCompletePullRequestPayload
-        let discovery: DiscoveredPullRequest
         var comments: [String: GitHubPayloadComment]
         var reviews: [String: GitHubPayloadReview]
         var opinionatedReviews: [String: GitHubPayloadReview]
@@ -152,9 +155,8 @@ struct GitHubPullRequestFetcher: Sendable {
         var assignees: [String: GitHubPayloadUser]
         var reviewRequests: [String: GitHubPayloadReviewRequest]
 
-        init(payload: GitHubCompletePullRequestPayload, discovery: DiscoveredPullRequest) {
+        init(payload: GitHubCompletePullRequestPayload) {
             self.payload = payload
-            self.discovery = discovery
             comments = Dictionary(uniqueKeysWithValues: payload.comments.nodes.map { ($0.id, $0) })
             reviews = Dictionary(uniqueKeysWithValues: payload.reviews.nodes.map { ($0.id, $0) })
             opinionatedReviews = Dictionary(uniqueKeysWithValues: payload.latestOpinionatedReviews.nodes.map { ($0.id, $0) })
@@ -227,13 +229,14 @@ struct GitHubPullRequestFetcher: Sendable {
         }
     }
 
+    /// Searches all four lanes in one query. Only a lane past GitHub's 1,000 result limit needs the creation
+    /// bounds read, which splits it into intervals below the limit.
     func discover(login: String) async throws -> GitHubDiscoveryResult {
-        let bounds = try await fetchBounds(login: login)
         var identities: [String: DiscoveredPullRequest] = [:]
         var coverage: [GitHubDiscoveryLane: [ClosedRange<Int>]] = [:]
         let initial = try await read(
             GitHubPullRequestQueries.discoveryPage,
-            discoveryVariables(login: login, bounds: bounds)
+            discoveryVariables(login: login)
         ) { data in
             let payload = try decoder.decode(GitHubGraphQLPayload<DiscoveryData>.self, from: data)
             try validate(errors: payload.errors)
@@ -241,40 +244,17 @@ struct GitHubPullRequestFetcher: Sendable {
             return initial
         }
 
+        var bounds: [GitHubDiscoveryLane: Bounds]?
         for lane in GitHubDiscoveryLane.allCases {
-            let firstPage = initial.payload(for: lane)
             let leaves: [LeafResult]
-            guard let laneBounds = bounds[lane] else {
-                leaves = try await discoverNewlyPopulatedLane(lane, login: login, firstPage: firstPage)
-                coverage[lane] = leaves.map(\.interval)
-                try record(leaves, lane: lane, into: &identities)
-                continue
-            }
-            let interval = laneBounds.lower...laneBounds.upper
-            if firstPage.issueCount > 1_000 {
-                leaves = try await discoverLane(lane, login: login, bounds: laneBounds, splitsInitialInterval: true)
+            if let whole = try await discoverWholeLane(lane, login: login, firstPage: initial.payload(for: lane)) {
+                leaves = whole
             } else {
-                let result = try await fetchLeaf(
-                    lane,
-                    login: login,
-                    interval: interval,
-                    laneUpper: laneBounds.upper,
-                    initialPage: firstPage
-                )
-                if result.exceededCap {
-                    leaves = try await discoverLane(lane, login: login, bounds: laneBounds, splitsInitialInterval: true)
-                } else if result.nodes.count < result.finalCount {
-                    let retry = try await fetchLeaf(lane, login: login, interval: interval, laneUpper: laneBounds.upper)
-                    if retry.exceededCap {
-                        leaves = try await discoverLane(lane, login: login, bounds: laneBounds, splitsInitialInterval: true)
-                    } else if retry.nodes.count >= retry.finalCount {
-                        leaves = [LeafResult(interval: interval, nodes: retry.nodes)]
-                    } else {
-                        throw GitHubReadError.incompleteCoverage("Incomplete \(lane.rawValue) discovery interval")
-                    }
-                } else {
-                    leaves = [LeafResult(interval: interval, nodes: result.nodes)]
+                if bounds == nil { bounds = try await fetchBounds(login: login) }
+                guard let laneBounds = bounds?[lane] else {
+                    throw GitHubReadError.incompleteCoverage("Missing creation bounds for \(lane.rawValue)")
                 }
+                leaves = try await discoverSplitLane(lane, login: login, bounds: laneBounds)
             }
             coverage[lane] = leaves.map(\.interval)
             try record(leaves, lane: lane, into: &identities)
@@ -315,19 +295,20 @@ struct GitHubPullRequestFetcher: Sendable {
         }
     }
 
-    /// A lane that was empty at the bounds query is searched without a date range, so PRs created since still count.
-    private func discoverNewlyPopulatedLane(
+    /// Reads a lane's remaining search pages. Nil when the lane has more results than one search returns.
+    private func discoverWholeLane(
         _ lane: GitHubDiscoveryLane,
         login: String,
         firstPage: GitHubDiscoverySearchPayload
-    ) async throws -> [LeafResult] {
+    ) async throws -> [LeafResult]? {
         guard firstPage.issueCount > 0 else { return [] }
         let query = baseQuery(for: lane, login: login)
         var result = try await fetchSearchLeaf(query: query, initialPage: firstPage)
         if !result.exceededCap, result.nodes.count < result.finalCount {
             result = try await fetchSearchLeaf(query: query, initialPage: nil)
         }
-        guard !result.exceededCap, result.nodes.count >= result.finalCount else {
+        if result.exceededCap { return nil }
+        guard result.nodes.count >= result.finalCount else {
             throw GitHubReadError.incompleteCoverage("Incomplete \(lane.rawValue) discovery")
         }
         let seconds = try result.nodes.map { Int(try parseDate($0.createdAt).timeIntervalSince1970) }
@@ -349,32 +330,20 @@ struct GitHubPullRequestFetcher: Sendable {
         _ discovered: [DiscoveredPullRequest],
         login: String
     ) async throws -> [GitHubHydratedPullRequest] {
-        var accumulators: [String: HydrationAccumulator] = [:]
-        var continuations: [Continuation] = []
-        let identities = Dictionary(uniqueKeysWithValues: discovered.map { ($0.id, $0) })
-
         let batches = try await runConcurrently(Self.hydrationChunks(discovered).enumerated().map { index, chunk in
             (GitHubReadOrder(.knownHydration, index), { @Sendable [self] in
-                try await readHydrationBatch(chunk.map(\.id), mayBeRefused: false)
+                try await readHydrationBatch(chunk.map(\.id), mayBeRefused: false, ordinal: index)
             })
         })
-        try applyHydrationOutcomes(
-            batches,
-            identity: { identities[$0]! },
-            refusedIsMissing: { _ in false },
-            into: &accumulators,
-            queue: &continuations
-        )
-
-        try await runContinuationRounds(&accumulators, queue: continuations)
+        let combined = try combine(batches, refusedIsMissing: { _ in false })
         // A missing PR has no accumulator, so it fails here.
-        return try finishHydration(accumulators, order: discovered.map(\.id), missing: [], login: login)
+        return try finishHydration(combined.accumulators, order: discovered, missing: [], login: login)
     }
 
     /// Reads a complete PR refresh's GraphQL data. Discovery, the viewer teams read (unless `reusableViewerTeams`
     /// is given) and hydration of the `known` PRs run together, and newly discovered PRs hydrate as soon as
-    /// discovery ends. Discovery results then apply to every hydrated PR in a fixed order, and continuation reads
-    /// every hydrated PR's remaining pages.
+    /// discovery ends. Each hydration batch reads its own PRs' remaining pages without waiting for the others.
+    /// Discovery results then apply to every hydrated PR.
     ///
     /// A PR discovery found takes its identity from discovery. A known PR discovery no longer finds keeps its
     /// `known` identity, and only for it does a refused node count as missing.
@@ -403,7 +372,6 @@ struct GitHubPullRequestFetcher: Sendable {
         let knownChunks = Self.hydrationChunks(known)
         let chain = withPriority(.chain)
 
-        // Phases 1 and 2.
         var jobs: [(GitHubReadOrder, @Sendable () async throws -> RefreshJobResult)] = []
         if reusableViewerTeams == nil {
             jobs.append((GitHubReadOrder(.viewerTeams), {
@@ -415,14 +383,14 @@ struct GitHubPullRequestFetcher: Sendable {
             let newChunks = Self.hydrationChunks(discovery.pullRequests.filter { knownByID[$0.id] == nil })
             let newBatches = try await runConcurrently(newChunks.enumerated().map { index, chunk in
                 (GitHubReadOrder(.newHydration, index), { @Sendable [self] in
-                    try await readHydrationBatch(chunk.map(\.id), mayBeRefused: false)
+                    try await readHydrationBatch(chunk.map(\.id), mayBeRefused: false, ordinal: knownChunks.count + index)
                 })
             })
             return .discovery(discovery, newBatches: newBatches)
         }))
         for (index, chunk) in knownChunks.enumerated() {
             jobs.append((GitHubReadOrder(.knownHydration, index), { [self] in
-                .hydration(try await readHydrationBatch(chunk.map(\.id), mayBeRefused: true))
+                .hydration(try await readHydrationBatch(chunk.map(\.id), mayBeRefused: true, ordinal: index))
             }))
         }
         var viewerTeams = reusableViewerTeams ?? []
@@ -440,35 +408,28 @@ struct GitHubPullRequestFetcher: Sendable {
         }
         guard let discovery else { throw GitHubReadError.invalidPayload }
 
-        // Phase 3: known batches by index, then new batches by index, positions in order. A PR discovery found
-        // takes its identity from discovery, and lost access is expected only for a PR that dropped out of search.
+        // A PR discovery found takes its identity from discovery, and lost access is expected only for a PR that
+        // dropped out of search.
         let discoveredByID = Dictionary(uniqueKeysWithValues: discovery.pullRequests.map { ($0.id, $0) })
-        var accumulators: [String: HydrationAccumulator] = [:]
-        var continuations: [Continuation] = []
-        let missingIDs = try applyHydrationOutcomes(
-            knownBatches + newBatches,
-            identity: { discoveredByID[$0] ?? knownByID[$0]! },
-            refusedIsMissing: { discoveredByID[$0] == nil },
-            into: &accumulators,
-            queue: &continuations
-        )
-
-        // Phase 4.
-        try await runContinuationRounds(&accumulators, queue: continuations)
-        let order = discovery.pullRequests.map(\.id) + known.map(\.id).filter { discoveredByID[$0] == nil }
+        let combined = try combine(knownBatches + newBatches, refusedIsMissing: { discoveredByID[$0] == nil })
         return GitHubRefreshRead(
             viewerTeams: viewerTeams,
             discovery: discovery,
-            pullRequests: try finishHydration(accumulators, order: order, missing: missingIDs, login: login),
-            missingPullRequestIDs: missingIDs
+            pullRequests: try finishHydration(
+                combined.accumulators,
+                order: discovery.pullRequests + known.filter { discoveredByID[$0.id] == nil },
+                missing: combined.missingIDs,
+                login: login
+            ),
+            missingPullRequestIDs: combined.missingIDs
         )
     }
 
-    /// Checks that every listed thread had its comments read, then normalizes the hydrated PRs in `order`. Every
-    /// PR in `order` must be hydrated or missing.
+    /// Checks that every listed thread had its comments read, then normalizes the hydrated PRs in `order`, which
+    /// also gives each PR's identity. Every PR in `order` must be hydrated or missing.
     private func finishHydration(
         _ accumulators: [String: HydrationAccumulator],
-        order: [String],
+        order: [DiscoveredPullRequest],
         missing: Set<String>,
         login: String
     ) throws -> [GitHubHydratedPullRequest] {
@@ -479,15 +440,15 @@ struct GitHubPullRequestFetcher: Sendable {
                 throw GitHubReadError.incompleteCoverage("Thread \(threadID) comments were not read")
             }
         }
-        return try order.compactMap { id -> GitHubHydratedPullRequest? in
-            guard let accumulator = accumulators[id] else {
-                guard missing.contains(id) else { throw GitHubReadError.invalidPayload }
+        return try order.compactMap { identity -> GitHubHydratedPullRequest? in
+            guard let accumulator = accumulators[identity.id] else {
+                guard missing.contains(identity.id) else { throw GitHubReadError.invalidPayload }
                 return nil
             }
             return GitHubHydratedPullRequest(
-                pullRequest: try normalize(accumulator, login: login),
+                pullRequest: try normalize(accumulator, identity: identity, login: login),
                 providerState: accumulator.payload.state,
-                discovery: accumulator.discovery,
+                discovery: identity,
                 hasTeamReviewRequest: accumulator.reviewRequests.values.contains {
                     $0.requestedReviewer?.typename == "Team"
                 }
@@ -495,13 +456,15 @@ struct GitHubPullRequestFetcher: Sendable {
         }
     }
 
-    /// Reads every queued continuation in rounds of up to `continuationRoundWidth` batches sent together. A round
-    /// behaves like one larger batch: its cursors are checked before any read is sent, its pages merge in batch
-    /// order, then position order, and its failed entries retry after all its pages merged. Entries a round's
-    /// merge queues run in a later round.
+    /// Reads one hydration batch's queued continuations in rounds of up to `continuationRoundWidth` batches sent
+    /// together. A round behaves like one larger batch: its cursors are checked before any read is sent, its pages
+    /// merge in batch order, then position order, and its failed entries retry after all its pages merged. Entries
+    /// a round's merge queues run in a later round. `ordinal` is the hydration batch's place in the refresh, which
+    /// orders its failures against other batches' failures.
     private func runContinuationRounds(
         _ accumulators: inout [String: HydrationAccumulator],
-        queue initial: [Continuation]
+        queue initial: [Continuation],
+        ordinal: Int
     ) async throws {
         var queue = initial
         var visitedCursors: [ContinuationVisit: Set<String?>] = [:]
@@ -520,7 +483,8 @@ struct GitHubPullRequestFetcher: Sendable {
                 }
             }
             let decodedBatches = try await runConcurrently(batches.enumerated().map { index, batch in
-                (GitHubReadOrder(.continuation, index), { @Sendable [self] in
+                let order = ordinal * GitHubPullRequestQueries.continuationRoundWidth + index
+                return (GitHubReadOrder(.continuation, order), { @Sendable [self] in
                     try await read(continuationQuery(batch), continuationVariables(batch)) { data in
                         try decodeContinuationPages(data, batch: batch, allowsScopedErrors: true)
                     }
@@ -670,11 +634,36 @@ struct GitHubPullRequestFetcher: Sendable {
         }
     }
 
+    /// Reads one hydration batch and every remaining page of its PRs. It touches no state shared with other batches.
+    private func readHydrationBatch(_ ids: [String], mayBeRefused: Bool, ordinal: Int) async throws -> HydrationBatch {
+        var batch = HydrationBatch()
+        var continuations: [Continuation] = []
+        for (id, outcome) in try await readHydrationNodes(ids, mayBeRefused: mayBeRefused) {
+            switch outcome {
+            case .node(let node, let connectionPages):
+                try storeHydrationNode(
+                    node,
+                    connectionPages: connectionPages,
+                    accumulators: &batch.accumulators,
+                    continuations: &continuations
+                )
+            case .missing:
+                batch.missingIDs.insert(id)
+            case .refused(let errors):
+                batch.refusals.append((id, errors))
+            }
+        }
+        try await runContinuationRounds(&batch.accumulators, queue: continuations, ordinal: ordinal)
+        return batch
+    }
+
     /// Reads one hydration batch, then in index order the single-node retries of nodes with errors at their path.
-    /// It checks every node it returns but touches no shared state. `mayBeRefused` reports a retry whose node
-    /// GitHub refuses (only NOT_FOUND or FORBIDDEN at it, at least one FORBIDDEN) as `.refused`; otherwise that
-    /// refusal throws at once.
-    private func readHydrationBatch(_ ids: [String], mayBeRefused: Bool) async throws -> HydrationBatch {
+    /// `mayBeRefused` reports a retry whose node GitHub refuses (only NOT_FOUND or FORBIDDEN at it, at least one
+    /// FORBIDDEN) as `.refused`; otherwise that refusal throws at once.
+    private func readHydrationNodes(
+        _ ids: [String],
+        mayBeRefused: Bool
+    ) async throws -> [(id: String, outcome: HydrationOutcome)] {
         let batch = try await read(GitHubPullRequestQueries.hydration, ["ids": .strings(ids)]) { data in
             let raw = try rawHydrationResponse(data, expectedCount: ids.count)
             var failedIndices = Set<Int>()
@@ -696,7 +685,7 @@ struct GitHubPullRequestFetcher: Sendable {
                 return .node(node, continuations: try connectionContinuations(for: node))
             }
         }
-        var outcomes: HydrationBatch = []
+        var outcomes: [(id: String, outcome: HydrationOutcome)] = []
         for (index, outcome) in batch.enumerated() {
             if let outcome {
                 outcomes.append((ids[index], outcome))
@@ -722,55 +711,41 @@ struct GitHubPullRequestFetcher: Sendable {
         return outcomes
     }
 
-    /// Stores hydration outcomes in batch order, then position order, and returns the IDs of missing PRs.
-    /// `identity` supplies each PR's identity. A refused PR is missing when `refusedIsMissing` says so, and
+    /// Joins hydration batches in batch order. A refused PR is missing when `refusedIsMissing` says so, and
     /// otherwise fails the read.
-    @discardableResult
-    private func applyHydrationOutcomes(
+    private func combine(
         _ batches: [HydrationBatch],
-        identity: (String) -> DiscoveredPullRequest,
-        refusedIsMissing: (String) -> Bool,
-        into accumulators: inout [String: HydrationAccumulator],
-        queue continuations: inout [Continuation]
-    ) throws -> Set<String> {
+        refusedIsMissing: (String) -> Bool
+    ) throws -> (accumulators: [String: HydrationAccumulator], missingIDs: Set<String>) {
+        var accumulators: [String: HydrationAccumulator] = [:]
         var missingIDs = Set<String>()
         for batch in batches {
-            for (id, outcome) in batch {
-                switch outcome {
-                case .node(let node, let connectionPages):
-                    try storeHydrationNode(
-                        node,
-                        connectionPages: connectionPages,
-                        identity: identity(id),
-                        accumulators: &accumulators,
-                        continuations: &continuations
-                    )
-                case .missing:
-                    missingIDs.insert(id)
-                case .refused(let errors):
-                    guard refusedIsMissing(id) else {
-                        try validate(errors: errors)
-                        throw GitHubReadError.invalidPayload
-                    }
-                    missingIDs.insert(id)
+            try accumulators.merge(batch.accumulators) { duplicate, _ in
+                throw GitHubReadError.incompleteCoverage("Duplicate hydration node \(duplicate.payload.id)")
+            }
+            missingIDs.formUnion(batch.missingIDs)
+            for (id, errors) in batch.refusals {
+                guard refusedIsMissing(id) else {
+                    try validate(errors: errors)
+                    throw GitHubReadError.invalidPayload
                 }
+                missingIDs.insert(id)
             }
         }
-        return missingIDs
+        return (accumulators, missingIDs)
     }
 
     /// Queues a hydrated PR's connection pages, then records its threads and queues their first comment reads.
     private func storeHydrationNode(
         _ node: GitHubCompletePullRequestPayload,
         connectionPages: [Continuation],
-        identity: DiscoveredPullRequest,
         accumulators: inout [String: HydrationAccumulator],
         continuations: inout [Continuation]
     ) throws {
         guard accumulators[node.id] == nil else {
             throw GitHubReadError.incompleteCoverage("Duplicate hydration node \(node.id)")
         }
-        var accumulator = HydrationAccumulator(payload: node, discovery: identity)
+        var accumulator = HydrationAccumulator(payload: node)
         continuations.append(contentsOf: connectionPages)
         for thread in node.reviewThreads.nodes {
             queueFirstCommentRead(of: thread, prID: node.id, attempt: 0, accumulator: &accumulator, queue: &continuations)
@@ -1278,7 +1253,11 @@ struct GitHubPullRequestFetcher: Sendable {
         }
     }
 
-    private func normalize(_ value: HydrationAccumulator, login: String) throws -> PullRequest {
+    private func normalize(
+        _ value: HydrationAccumulator,
+        identity: DiscoveredPullRequest,
+        login: String
+    ) throws -> PullRequest {
         let payload = value.payload
         let topLevelComments = try value.comments.values.map { comment in
             try normalizeComment(comment, source: .pullRequest, threadID: nil, login: login)
@@ -1356,10 +1335,10 @@ struct GitHubPullRequestFetcher: Sendable {
             reviewCount: value.reviews.count,
             recentReviews: reviews,
             headRefOid: payload.headRefOid,
-            reviewRequestKind: reviewRequestKind(for: value, login: login),
+            reviewRequestKind: reviewRequestKind(for: value, identity: identity, login: login),
             requestedTeams: try requestedTeams(for: value),
             isAssignedToViewer: value.assignees.values.contains { $0.login.caseInsensitiveCompare(login) == .orderedSame },
-            isMine: value.discovery.isAuthored || payload.author?.login.caseInsensitiveCompare(login) == .orderedSame,
+            isMine: identity.isAuthored || payload.author?.login.caseInsensitiveCompare(login) == .orderedSame,
             author: payload.author?.login ?? "unknown",
             authorIsBot: payload.author?.isBot,
             authorAvatarURL: payload.author?.avatarUrl,
@@ -1447,12 +1426,16 @@ struct GitHubPullRequestFetcher: Sendable {
         return gitHubDecision == "APPROVED" ? .approved : .reviewRequired
     }
 
-    private func reviewRequestKind(for value: HydrationAccumulator, login: String) -> ReviewRequestKind {
+    private func reviewRequestKind(
+        for value: HydrationAccumulator,
+        identity: DiscoveredPullRequest,
+        login: String
+    ) -> ReviewRequestKind {
         let direct = value.reviewRequests.values.contains { request in
             request.requestedReviewer?.typename == "User"
                 && request.requestedReviewer?.login?.caseInsensitiveCompare(login) == .orderedSame
         }
-        let team = value.discovery.isTeamRequested && value.reviewRequests.values.contains {
+        let team = identity.isTeamRequested && value.reviewRequests.values.contains {
             $0.requestedReviewer?.typename == "Team"
         }
         return ReviewRequestKind(direct: direct, team: team)
@@ -1692,11 +1675,10 @@ struct GitHubPullRequestFetcher: Sendable {
         let nodes: [GitHubDiscoveryNode]
     }
 
-    private func discoverLane(
+    private func discoverSplitLane(
         _ lane: GitHubDiscoveryLane,
         login: String,
-        bounds: Bounds,
-        splitsInitialInterval: Bool
+        bounds: Bounds
     ) async throws -> [LeafResult] {
         func split(_ interval: ClosedRange<Int>) throws -> [ClosedRange<Int>] {
             guard interval.lowerBound < interval.upperBound else {
@@ -1705,8 +1687,7 @@ struct GitHubPullRequestFetcher: Sendable {
             let midpoint = interval.lowerBound + (interval.upperBound - interval.lowerBound) / 2
             return [(midpoint + 1)...interval.upperBound, interval.lowerBound...midpoint]
         }
-        let initial = bounds.lower...bounds.upper
-        var queue = splitsInitialInterval ? try split(initial) : [initial]
+        var queue = try split(bounds.lower...bounds.upper)
         var complete: [LeafResult] = []
         while let interval = queue.popLast() {
             let pageResult = try await fetchLeaf(lane, login: login, interval: interval, laneUpper: bounds.upper)
@@ -1731,12 +1712,11 @@ struct GitHubPullRequestFetcher: Sendable {
         _ lane: GitHubDiscoveryLane,
         login: String,
         interval: ClosedRange<Int>,
-        laneUpper: Int,
-        initialPage: GitHubDiscoverySearchPayload? = nil
+        laneUpper: Int
     ) async throws -> (nodes: [GitHubDiscoveryNode], finalCount: Int, exceededCap: Bool) {
         try await fetchSearchLeaf(
             query: "\(baseQuery(for: lane, login: login)) \(createdQualifier(interval, laneUpper: laneUpper))",
-            initialPage: initialPage
+            initialPage: nil
         )
     }
 
@@ -1748,20 +1728,10 @@ struct GitHubPullRequestFetcher: Sendable {
         return "created:\(formatSecond(interval.lowerBound))..\(formatSecond(interval.upperBound))"
     }
 
-    private func discoveryVariables(
-        login: String,
-        bounds: [GitHubDiscoveryLane: Bounds]
-    ) -> [String: GitHubQueryValue] {
+    private func discoveryVariables(login: String) -> [String: GitHubQueryValue] {
         var result: [String: GitHubQueryValue] = [:]
         for lane in GitHubDiscoveryLane.allCases {
-            let base = baseQuery(for: lane, login: login)
-            if let bounds = bounds[lane] {
-                result["\(lane.rawValue)Query"] = .string(
-                    "\(base) \(createdQualifier(bounds.lower...bounds.upper, laneUpper: bounds.upper))"
-                )
-            } else {
-                result["\(lane.rawValue)Query"] = .string(base)
-            }
+            result["\(lane.rawValue)Query"] = .string(baseQuery(for: lane, login: login))
             result["\(lane.rawValue)Cursor"] = .null
         }
         return result

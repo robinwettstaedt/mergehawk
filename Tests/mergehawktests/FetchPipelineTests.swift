@@ -7,7 +7,6 @@ final class FetchPipelineTests: XCTestCase {
         let node = Self.discoveryNode()
         let transport = PipelineTransport(
             responses: [
-                Self.discoveryBoundsResponse(node: node),
                 Self.discoveryPageResponse(node: node),
                 Self.hydrationResponse()
             ],
@@ -24,11 +23,11 @@ final class FetchPipelineTests: XCTestCase {
         XCTAssertTrue(discovery.pullRequests[0].isDirectlyRequested)
         XCTAssertTrue(discovery.pullRequests[0].isTeamRequested)
         XCTAssertEqual(hydrated.map(\.pullRequest.id), ["PR_PIPELINE"])
-        XCTAssertEqual(transport.metrics.requestCount, 3)
+        XCTAssertEqual(transport.metrics.requestCount, 2)
         XCTAssertEqual(transport.metrics.completeHydrationRequests, 1)
-        XCTAssertEqual(transport.metrics.injectedNetworkDelay, 0.06, accuracy: 0.000_1)
+        XCTAssertEqual(transport.metrics.injectedNetworkDelay, 0.04, accuracy: 0.000_1)
         print(
-            "Fetch cost complete-provider-small: discovery+hydration requests=3, "
+            "Fetch cost complete-provider-small: discovery+hydration requests=2, "
                 + "selected-query-bytes=\(transport.metrics.selectedFieldFootprint), "
                 + "response-bytes=\(transport.metrics.responsePayloadBytes), "
                 + "injected-delay=\(transport.metrics.injectedNetworkDelay)s"
@@ -210,15 +209,6 @@ final class FetchPipelineTests: XCTestCase {
             "createdAt": "2026-01-01T00:00:00Z",
             "repository": ["nameWithOwner": "acme/app"]
         ]
-    }
-
-    private static func discoveryBoundsResponse(node: [String: Any]) -> Data {
-        var data: [String: Any] = [:]
-        for lane in GitHubDiscoveryLane.allCases {
-            data["\(lane.rawValue)Oldest"] = ["nodes": [node]]
-            data["\(lane.rawValue)Newest"] = ["nodes": [node]]
-        }
-        return json(["data": data])
     }
 
     private static func discoveryPageResponse(node: [String: Any]) -> Data {
