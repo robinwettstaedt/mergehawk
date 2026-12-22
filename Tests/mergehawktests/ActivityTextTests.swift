@@ -121,6 +121,20 @@ final class ActivityTextTests: XCTestCase {
         }
     }
 
+    func testAReviewTextWithoutBodyTextFailsTheRead() async throws {
+        let server = Self.server { request, response in
+            guard request.query.contains("query ActivityText"),
+                  let nodes = (response["data"] as? [String: Any])?["nodes"] as? [[String: Any]] else { return }
+            response["data"] = ["nodes": nodes.map { $0.filter { $0.key != "bodyText" } }]
+        }
+        do {
+            _ = try await Self.refresh(server, saved: Self.unrelatedFacts)
+            XCTFail("Expected an invalid payload")
+        } catch {
+            XCTAssertEqual(error as? GitHubReadError, .invalidPayload)
+        }
+    }
+
     func testTextReadFailuresReportTheEarlierHydrationBatchForAnyArrivalOrder() async throws {
         let known = (0..<20).map { Fixtures.discovery(id: String(format: "PR_%02d", $0)) }
         for seed in UInt64(1)...10 {

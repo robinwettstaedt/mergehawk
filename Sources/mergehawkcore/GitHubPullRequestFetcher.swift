@@ -724,11 +724,21 @@ struct GitHubPullRequestFetcher: Sendable {
         let roundWidth = GitHubPullRequestQueries.continuationRoundWidth
         for start in stride(from: 0, to: batches.count, by: roundWidth) {
             let round = batches[start..<min(start + roundWidth, batches.count)]
-            let texts = try await runConcurrently(round.enumerated().map { index, ids in
-                (GitHubReadOrder(.activityText, ordinal * roundWidth + index), { @Sendable [self] in try await readActivityTexts(ids) })
+            let reads = try await runConcurrently(round.enumerated().map { index, ids in
+                (GitHubReadOrder(.activityText, ordinal * roundWidth + index), { @Sendable [self] in
+                    try await readActivityTexts(ids, allowsScopedErrors: true)
+                })
             })
-            for text in texts.joined() {
-                accumulators[prIDsByUnreadID[text.id]!]!.textFacts[text.id] = ActivityTextFacts(
+            var texts = reads.flatMap(\.texts)
+            // Like a continuation round, texts with errors at their path are read once more after the whole round.
+            for failedIDs in reads.map(\.failedIDs) where !failedIDs.isEmpty {
+                texts += try await readActivityTexts(failedIDs, allowsScopedErrors: false).texts
+            }
+            for text in texts {
+                let prID = prIDsByUnreadID[text.id]!
+                let isReview = accumulators[prID]!.reviews[text.id] != nil
+                if isReview, text.bodyText == nil { throw GitHubReadError.invalidPayload }
+                accumulators[prID]!.textFacts[text.id] = ActivityTextFacts(
                     updatedAt: try parseDate(text.updatedAt),
                     mentionsViewer: try mentions(login, in: text.bodyHTML),
                     hasSummaryText: text.bodyText.map(Self.hasText) ?? false
@@ -737,11 +747,12 @@ struct GitHubPullRequestFetcher: Sendable {
         }
     }
 
-    /// Reads the texts of `ids`. Those with errors at their path are read once more together.
-    private func readActivityTexts(_ ids: [String]) async throws -> [GitHubPayloadActivityText] {
-        func decode(_ data: Data, ids: [String], allowsScopedErrors: Bool) throws -> (
-            texts: [GitHubPayloadActivityText], failedIDs: [String]
-        ) {
+    /// Reads the texts of `ids`. With `allowsScopedErrors`, IDs with errors at their path are returned as failed.
+    private func readActivityTexts(
+        _ ids: [String],
+        allowsScopedErrors: Bool
+    ) async throws -> (texts: [GitHubPayloadActivityText], failedIDs: [String]) {
+        try await read(GitHubPullRequestQueries.activityText, ["ids": .strings(ids)]) { data in
             let raw = try rawHydrationResponse(data, expectedCount: ids.count)
             if !allowsScopedErrors { try validate(errors: raw.errors) }
             let failedIndices = try failedNodeIndices(raw.errors, count: ids.count)
@@ -754,15 +765,6 @@ struct GitHubPullRequestFetcher: Sendable {
             }
             return (texts, failedIndices.sorted().map { ids[$0] })
         }
-        let first = try await read(GitHubPullRequestQueries.activityText, ["ids": .strings(ids)]) { data in
-            try decode(data, ids: ids, allowsScopedErrors: true)
-        }
-        guard !first.failedIDs.isEmpty else { return first.texts }
-        return first.texts + (try await read(
-            GitHubPullRequestQueries.activityText, ["ids": .strings(first.failedIDs)]
-        ) { data in
-            try decode(data, ids: first.failedIDs, allowsScopedErrors: false).texts
-        })
     }
 
     /// The `nodes` positions that `errors` belong to. An error anywhere else fails the read.
