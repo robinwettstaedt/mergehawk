@@ -10,12 +10,11 @@ final class RefreshGoldenTests: XCTestCase {
     // The serial read's hashes. A hash mismatch means the refresh result changed for the same GitHub data.
     private static let steadyStateHash = "584baa0120cb6208b708e50c1f84920d5c3200cd1cad42e5d3ac4cc50155b3c9"
     private static let newPullRequestsHash = "5ed4265fca4d5c585fbdd6b0762806aa97a0c612da41217590d758aadf590396"
-    // The serial read sends 19 steady state, 19 with new PRs and 18 with teams reused. Known PRs now hydrate in
-    // one set of batches, one fewer than the serial read's discovered and dropped-out sets, and continuation
-    // rounds add one.
-    private static let steadyStateRequests = 19
-    private static let newPullRequestsRequests = 20
-    private static let reusedTeamsRequests = 18
+    // The refresh sends no creation bounds read, and each hydration batch of up to 10 PRs reads its own
+    // continuations.
+    private static let steadyStateRequests = 20
+    private static let newPullRequestsRequests = 21
+    private static let reusedTeamsRequests = 19
 
     override func tearDown() {
         RefreshGoldenURLProtocol.handler = nil
@@ -389,15 +388,6 @@ struct RefreshGoldenFixture {
                     ]
                 ]]
             ]]]])
-        }
-        if query.contains("query DiscoveryBounds") {
-            var data: [String: Any] = [:]
-            for lane in GitHubDiscoveryLane.allCases {
-                let specs = discovered.filter { $0.lane == lane }.sorted { $0.second < $1.second }
-                data["\(lane.rawValue)Oldest"] = ["nodes": specs.prefix(1).map(discoveryNode)]
-                data["\(lane.rawValue)Newest"] = ["nodes": specs.suffix(1).map(discoveryNode)]
-            }
-            return Self.json(["data": data])
         }
         if query.contains("query DiscoverPullRequests") {
             var data: [String: Any] = [:]

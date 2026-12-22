@@ -54,10 +54,17 @@ final class GitHubBudgetClientTests: XCTestCase {
     }
 
     func testOutOfOrderResponsesKeepTheHigherUsed() async throws {
-        Self.serveFetch(used: { query in query.contains("DiscoveryBounds") ? 960 : 950 })
+        // The discovery read answers with the higher count, and the viewer teams read after it with a lower one.
+        BudgetURLProtocol.handler = { request in
+            guard Self.graphQLQuery(request).contains("query ViewerTeams") else {
+                return Self.response(Self.emptyDiscovery(), request, headers: Self.budgetHeaders(used: 960))
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+            return Self.response(Self.emptyViewerTeams(), request, headers: Self.budgetHeaders(used: 950))
+        }
         let client = Self.client()
 
-        let result = try await Self.fetch(client)
+        let result = try await client.fetchCompletePullRequests(login: "rw", previousState: nil, reusableViewerTeams: nil)
 
         XCTAssertEqual(result.budgetReading?.used, 960)
         XCTAssertEqual(client.latestBudgetReading()?.used, 960)
@@ -83,7 +90,7 @@ final class GitHubBudgetClientTests: XCTestCase {
             let query = Self.graphQLQuery(request)
             let headers = attempt.isMultiple(of: 2) ? Self.strayHeaders(used: attempt) : Self.budgetHeaders(used: 20 + attempt)
             if query == GitHubClient.budgetReadQuery { return Self.response(Self.budgetReadBody(), request, headers: headers) }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request, headers: headers) }
+            if query.contains("query ViewerTeams") { return Self.response(Self.emptyViewerTeams(), request, headers: headers) }
             return Self.response(Self.emptyDiscovery(), request, headers: headers)
         }
         let client = Self.client()
@@ -92,7 +99,7 @@ final class GitHubBudgetClientTests: XCTestCase {
         let stray = try await client.fetchBudgetReading()
         // The stray answer still merges into the client-wide reading without hiding the main counter.
         XCTAssertEqual(client.latestBudgetReading(), Self.reading(used: 21))
-        let result = try await Self.fetch(client)
+        let result = try await client.fetchCompletePullRequests(login: "rw", previousState: nil, reusableViewerTeams: nil)
         let afterFetch = try await client.fetchBudgetReading()
 
         XCTAssertEqual(recorder.count, 5)
@@ -100,7 +107,7 @@ final class GitHubBudgetClientTests: XCTestCase {
         // The read returns its own response's reading, so the controller can see the stray answer.
         XCTAssertEqual(stray?.used, 2)
         XCTAssertEqual(stray?.resetAt, Self.reset.addingTimeInterval(600))
-        // The fetch saw the main counter, then the stray one.
+        // One of the fetch's two reads saw the main counter, the other the stray one.
         XCTAssertEqual(result.budgetReading, Self.reading(used: 23))
         XCTAssertEqual(afterFetch, Self.reading(used: 25))
         XCTAssertEqual(client.latestBudgetReading(), Self.reading(used: 25))
@@ -180,7 +187,6 @@ final class GitHubBudgetClientTests: XCTestCase {
             let query = graphQLQuery(request)
             let headers = budgetHeaders(used: used(query))
             if query == GitHubClient.budgetReadQuery { return response(budgetReadBody(), request, headers: headers) }
-            if query.contains("DiscoveryBounds") { return response(emptyBounds(), request, headers: headers) }
             if query.contains("DiscoverPullRequests") { return response(emptyDiscovery(), request, headers: headers) }
             XCTFail("Unexpected query \(query.prefix(80))")
             return response(Data(), request, status: 500)
@@ -210,17 +216,14 @@ final class GitHubBudgetClientTests: XCTestCase {
         ]
     }
 
-    private static func budgetReadBody() -> Data {
-        json(["data": ["rateLimit": ["limit": 5_000]]])
+    private static func emptyViewerTeams() -> Data {
+        json(["data": ["viewer": ["organizations": [
+            "pageInfo": ["hasNextPage": false, "endCursor": NSNull()], "nodes": []
+        ]]]])
     }
 
-    private static func emptyBounds() -> Data {
-        var object: [String: Any] = [:]
-        for lane in GitHubDiscoveryLane.allCases {
-            object["\(lane.rawValue)Oldest"] = ["nodes": []]
-            object["\(lane.rawValue)Newest"] = ["nodes": []]
-        }
-        return json(["data": object])
+    private static func budgetReadBody() -> Data {
+        json(["data": ["rateLimit": ["limit": 5_000]]])
     }
 
     private static func emptyDiscovery() -> Data {

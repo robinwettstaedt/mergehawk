@@ -18,13 +18,13 @@ final class GitHubReadLimiterTests: XCTestCase {
                     }
                 }
             }
-            await waitForCondition { gate.waitingCount == 4 && limiter.waitingCount == 6 }
-            XCTAssertEqual(running.value.peak, 4)
+            await waitForCondition { gate.waitingCount == 8 && limiter.waitingCount == 2 }
+            XCTAssertEqual(running.value.peak, 8)
             gate.open()
             try await group.waitForAll()
         }
 
-        XCTAssertEqual(running.value.peak, 4)
+        XCTAssertEqual(running.value.peak, 8)
         XCTAssertEqual(running.value.now, 0)
     }
 
@@ -239,7 +239,7 @@ final class GitHubReadLimiterTests: XCTestCase {
         let gate = AsyncGate()
         let reads = LockedBox<[String]>([])
         let fetcher = GitHubPullRequestFetcher(read: { query, _ in
-            reads.withValue { $0.append(query.contains("DiscoveryBounds") ? "bounds" : "other") }
+            reads.withValue { $0.append(query.contains("DiscoverPullRequests") ? "discovery" : "other") }
             await gate.wait()
             return Data(#"{"data": {"unexpected": true}}"#.utf8)
         }, limiter: limiter)
@@ -262,7 +262,7 @@ final class GitHubReadLimiterTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is GitHubReadStopped, "\(error)")
         }
-        XCTAssertEqual(reads.value, ["bounds"])
+        XCTAssertEqual(reads.value, ["discovery"])
         XCTAssertTrue(limiter.isStopped)
     }
 }

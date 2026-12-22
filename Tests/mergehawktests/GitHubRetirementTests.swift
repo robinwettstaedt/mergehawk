@@ -16,7 +16,6 @@ final class GitHubRetirementTests: XCTestCase {
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
             if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 return Self.response(Self.hydration(nodes: [
@@ -65,7 +64,6 @@ final class GitHubRetirementTests: XCTestCase {
             let query = Self.graphQLQuery(request)
             if query == GitHubClient.budgetReadQuery { return Self.budgetReadResponse(request) }
             if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 return Self.response(Self.hydration(nodes: [
@@ -122,7 +120,6 @@ final class GitHubRetirementTests: XCTestCase {
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
             if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 return Self.response(Self.hydration(nodes: [Self.completePR(state: "OPEN")]), request)
@@ -150,7 +147,6 @@ final class GitHubRetirementTests: XCTestCase {
                     ]
                 ]]), request)
             }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 return Self.response(Self.hydration(nodes: [Self.completePR(state: "OPEN")]), request)
@@ -169,11 +165,11 @@ final class GitHubRetirementTests: XCTestCase {
         ])
     }
 
-    func testViewerTeamsFailureFailsTheCompletePRRefreshBeforeDiscoveryReadsItsPullRequests() async throws {
+    func testViewerTeamsFailureFailsTheCompletePRRefreshBeforeNewPullRequestsHydrate() async throws {
         let previous = Self.previousState(Self.previousPR())
-        let discoveryPageRequests = LockedBox(0)
-        // The teams failure arrives while the bounds read, sent alongside it, is still out.
-        RetirementURLProtocol.delay = { Self.graphQLQuery($0).contains("DiscoveryBounds") ? 0.2 : 0 }
+        let newPullRequestReads = LockedBox(0)
+        // The teams failure arrives while the discovery read, sent alongside it, is still out.
+        RetirementURLProtocol.delay = { Self.graphQLQuery($0).contains("DiscoverPullRequests") ? 0.2 : 0 }
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
             if query.contains("query ViewerTeams") {
@@ -182,11 +178,8 @@ final class GitHubRetirementTests: XCTestCase {
                     "errors": [["message": "Resource not accessible by integration", "type": "FORBIDDEN"]]
                 ]), request)
             }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
-            if query.contains("DiscoverPullRequests") {
-                discoveryPageRequests.increment()
-                return Self.response(Self.emptyDiscovery(), request)
-            }
+            if query.contains("DiscoverPullRequests") { return Self.response(Self.discoveryOfNewPR(), request) }
+            if (Self.graphQLVariables(request)["ids"] as? [String])?.contains("PR_NEW") == true { newPullRequestReads.increment() }
             return Self.response(Self.hydration(nodes: [Self.completePR(state: "OPEN")]), request)
         }
 
@@ -197,15 +190,15 @@ final class GitHubRetirementTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? GitHubReadError, .accessDenied)
         }
-        XCTAssertEqual(discoveryPageRequests.value, 0)
+        XCTAssertEqual(newPullRequestReads.value, 0)
     }
 
-    func testKnownPRHydrationFailureFailsTheCompletePRRefreshBeforeDiscoveryReadsItsPullRequests() async throws {
+    func testKnownPRHydrationFailureFailsTheCompletePRRefreshBeforeNewPullRequestsHydrate() async throws {
         let previous = Self.previousState(Self.previousPR())
         let viewerTeamRequests = LockedBox(0)
-        let discoveryPageRequests = LockedBox(0)
-        // The hydration failure arrives while the bounds read, sent alongside it, is still out.
-        RetirementURLProtocol.delay = { Self.graphQLQuery($0).contains("DiscoveryBounds") ? 0.2 : 0 }
+        let newPullRequestReads = LockedBox(0)
+        // The hydration failure arrives while the discovery read, sent alongside it, is still out.
+        RetirementURLProtocol.delay = { Self.graphQLQuery($0).contains("DiscoverPullRequests") ? 0.2 : 0 }
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
             if query.contains("query ViewerTeams") {
@@ -215,12 +208,9 @@ final class GitHubRetirementTests: XCTestCase {
                     "ancestors": ["pageInfo": ["hasNextPage": false], "nodes": []]
                 ]]), request)
             }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
-            if query.contains("DiscoverPullRequests") {
-                discoveryPageRequests.increment()
-                return Self.response(Self.emptyDiscovery(), request)
-            }
+            if query.contains("DiscoverPullRequests") { return Self.response(Self.discoveryOfNewPR(), request) }
             if query.contains("CompletePullRequests") {
+                if (Self.graphQLVariables(request)["ids"] as? [String])?.contains("PR_NEW") == true { newPullRequestReads.increment() }
                 return Self.response(Self.json(["data": ["nodes": []]]), request)
             }
             XCTFail("Unexpected query \(query.prefix(80))")
@@ -235,7 +225,7 @@ final class GitHubRetirementTests: XCTestCase {
             XCTAssertEqual(error as? GitHubReadError, .invalidPayload)
         }
         XCTAssertEqual(viewerTeamRequests.value, 1)
-        XCTAssertEqual(discoveryPageRequests.value, 0)
+        XCTAssertEqual(newPullRequestReads.value, 0)
     }
 
     // MARK: Concurrent failures
@@ -282,7 +272,7 @@ final class GitHubRetirementTests: XCTestCase {
                 return Self.response(Self.json(["data": ["nodes": []]]), request)
             }
             Self.waitUntilHandled(invalidPayloadServed)
-            if query.contains("DiscoveryBounds") { return Self.response(Data(), request, status: 401) }
+            if query.contains("DiscoverPullRequests") { return Self.response(Data(), request, status: 401) }
             return Self.response(Self.json(["message": "secondary rate limit"]), request, status: 403, headers: ["Retry-After": "60"])
         }
 
@@ -341,15 +331,15 @@ final class GitHubRetirementTests: XCTestCase {
     }
 
     func testReadInFlightAtTheFirstFailureCompletesAndItsBudgetCounts() async throws {
-        let boundsAnswered = LockedBox(false)
+        let discoveryAnswered = LockedBox(false)
         RetirementURLProtocol.delay = { request in
-            Self.graphQLQuery(request).contains("DiscoveryBounds") ? 0.2 : 0
+            Self.graphQLQuery(request).contains("DiscoverPullRequests") ? 0.2 : 0
         }
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
-            if query.contains("DiscoveryBounds") {
-                boundsAnswered.withValue { $0 = true }
-                return Self.response(Self.emptyBounds(), request, headers: [
+            if query.contains("DiscoverPullRequests") {
+                discoveryAnswered.withValue { $0 = true }
+                return Self.response(Self.emptyDiscovery(), request, headers: [
                     "X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "4223", "X-RateLimit-Used": "777",
                     "X-RateLimit-Reset": "\(Int(Date().addingTimeInterval(3_600).timeIntervalSince1970))"
                 ])
@@ -366,21 +356,21 @@ final class GitHubRetirementTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? GitHubReadError, .invalidPayload)
         }
-        XCTAssertTrue(boundsAnswered.value)
+        XCTAssertTrue(discoveryAnswered.value)
         XCTAssertEqual(client.latestBudgetReading()?.used, 777)
     }
 
     func testFirstFailureSendsNoQueuedReadAndEndsABackoff() async throws {
-        // Six reads start against four permits: every hydration batch fails, so the two queued reads never go out.
+        // Eleven reads start against eight permits: every hydration batch fails, so the queued reads never go out.
         let requests = LockedBox<[String]>([])
         RetirementURLProtocol.delay = { request in
             Self.graphQLQuery(request).contains("CompletePullRequests") ? 0.05 : 0.2
         }
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
-            let name = ["CompletePullRequests", "DiscoveryBounds", "DiscoverPullRequests"].first { query.contains($0) }
+            let name = ["CompletePullRequests", "DiscoverPullRequests"].first { query.contains($0) }
             requests.withValue { $0.append(name ?? query) }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
+            if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             return Self.response(Self.json(["data": ["nodes": []]]), request)
         }
         let many = (0..<100).map { Self.previousPR(id: String(format: "PR_%03d", $0), number: $0 + 1) }
@@ -391,17 +381,16 @@ final class GitHubRetirementTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? GitHubReadError, .invalidPayload)
         }
-        XCTAssertEqual(requests.value.count, 4)
-        XCTAssertFalse(requests.value.contains("DiscoverPullRequests"))
+        XCTAssertEqual(requests.value.count, 8)
 
-        // A bounds read in its 5xx backoff when the hydration fails sends no second attempt.
-        let boundsAttempts = LockedBox(0)
+        // A discovery read in its 5xx backoff when the hydration fails sends no second attempt.
+        let discoveryAttempts = LockedBox(0)
         RetirementURLProtocol.delay = { request in
             Self.graphQLQuery(request).contains("CompletePullRequests") ? 0.1 : 0
         }
         RetirementURLProtocol.handler = { request in
-            if Self.graphQLQuery(request).contains("DiscoveryBounds") {
-                boundsAttempts.increment()
+            if Self.graphQLQuery(request).contains("DiscoverPullRequests") {
+                discoveryAttempts.increment()
                 return Self.response(Data(), request, status: 502)
             }
             return Self.response(Self.json(["data": ["nodes": []]]), request)
@@ -413,21 +402,12 @@ final class GitHubRetirementTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? GitHubReadError, .invalidPayload)
         }
-        XCTAssertEqual(boundsAttempts.value, 1)
+        XCTAssertEqual(discoveryAttempts.value, 1)
     }
 
     func testRefusedPRThatDiscoveryStillFindsFailsTheRefresh() async throws {
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
-            if query.contains("DiscoveryBounds") {
-                var data: [String: Any] = [:]
-                for lane in GitHubDiscoveryLane.allCases {
-                    let nodes = lane == .authored ? [Self.discoveryNode(id: "PR_1", number: 1, second: 0)] : []
-                    data["\(lane.rawValue)Oldest"] = ["nodes": nodes]
-                    data["\(lane.rawValue)Newest"] = ["nodes": nodes]
-                }
-                return Self.response(Self.json(["data": data]), request)
-            }
             if query.contains("DiscoverPullRequests") {
                 var data: [String: Any] = [:]
                 for lane in GitHubDiscoveryLane.allCases {
@@ -463,7 +443,6 @@ final class GitHubRetirementTests: XCTestCase {
         let state = LockedBox("OPEN")
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 let merged = state.value == "MERGED"
@@ -507,7 +486,6 @@ final class GitHubRetirementTests: XCTestCase {
                 }
                 let query = Self.graphQLQuery(request)
                 if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-                if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
                 if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
                 if query.contains("CompletePullRequests") {
                     return Self.response(Self.hydration(nodes: [NSNull()]), request)
@@ -540,7 +518,6 @@ final class GitHubRetirementTests: XCTestCase {
                 }
                 let query = Self.graphQLQuery(request)
                 if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-                if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
                 if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
                 if query.contains("CompletePullRequests") {
                     hydrationAttempts.increment()
@@ -595,7 +572,6 @@ final class GitHubRetirementTests: XCTestCase {
                 }
                 let query = Self.graphQLQuery(request)
                 if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-                if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
                 if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
                 if query.contains("CompletePullRequests") {
                     return Self.response(Self.hydration(
@@ -658,7 +634,6 @@ final class GitHubRetirementTests: XCTestCase {
                 }
                 let query = Self.graphQLQuery(request)
                 if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-                if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
                 if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
                 if query.contains("CompletePullRequests") {
                     let ids = Self.graphQLVariables(request)["ids"] as? [String] ?? []
@@ -712,7 +687,6 @@ final class GitHubRetirementTests: XCTestCase {
             }
             let query = Self.graphQLQuery(request)
             if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 return Self.response(Self.hydration(nodes: [NSNull()]), request)
@@ -739,7 +713,6 @@ final class GitHubRetirementTests: XCTestCase {
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
             if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 return Self.response(Self.hydration(nodes: [
@@ -780,20 +753,6 @@ final class GitHubRetirementTests: XCTestCase {
         RetirementURLProtocol.handler = { request in
             let query = Self.graphQLQuery(request)
             if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-            if query.contains("DiscoveryBounds") {
-                var data: [String: Any] = [:]
-                for lane in GitHubDiscoveryLane.allCases {
-                    let nodes: [[String: Any]] = switch lane {
-                    case .assigned: [unrelated]
-                    case .direct: [directAndTeam]
-                    case .team: [keep]
-                    case .authored: []
-                    }
-                    data["\(lane.rawValue)Oldest"] = ["nodes": Array(nodes.prefix(1))]
-                    data["\(lane.rawValue)Newest"] = ["nodes": Array(nodes.suffix(1))]
-                }
-                return Self.response(Self.json(["data": data]), request)
-            }
             if query.contains("DiscoverPullRequests") {
                 var data: [String: Any] = [:]
                 for lane in GitHubDiscoveryLane.allCases {
@@ -880,7 +839,6 @@ final class GitHubRetirementTests: XCTestCase {
                 }
                 let query = Self.graphQLQuery(request)
                 if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-                if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
                 if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
                 if query.contains("CompletePullRequests") {
                     return Self.response(Self.hydration(nodes: [NSNull()]), request)
@@ -928,7 +886,6 @@ final class GitHubRetirementTests: XCTestCase {
             let query = Self.graphQLQuery(request)
             if query == GitHubClient.budgetReadQuery { return Self.budgetReadResponse(request) }
             if query.contains("query ViewerTeams") { return Self.response(Self.viewerTeams(), request) }
-            if query.contains("DiscoveryBounds") { return Self.response(Self.emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return Self.response(Self.emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 return Self.response(Self.hydration(nodes: [NSNull()]), request)
@@ -1024,11 +981,18 @@ final class GitHubRetirementTests: XCTestCase {
         )
     }
 
-    private static func emptyBounds() -> Data {
+    /// Discovery that finds one authored PR the previous state doesn't have.
+    private static func discoveryOfNewPR() -> Data {
         var object: [String: Any] = [:]
         for lane in GitHubDiscoveryLane.allCases {
-            object["\(lane.rawValue)Oldest"] = ["nodes": []]
-            object["\(lane.rawValue)Newest"] = ["nodes": []]
+            let nodes = lane == .authored ? [discoveryNode(id: "PR_NEW", number: 9, second: 0)] : []
+            object[lane.rawValue] = [
+                "issueCount": nodes.count, "nodes": nodes,
+                "pageInfo": [
+                    "startCursor": NSNull(), "endCursor": NSNull(),
+                    "hasPreviousPage": false, "hasNextPage": false
+                ]
+            ]
         }
         return json(["data": object])
     }

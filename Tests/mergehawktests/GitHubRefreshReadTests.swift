@@ -7,17 +7,17 @@ import XCTest
 final class GitHubRefreshReadTests: XCTestCase {
     private typealias Fixtures = GitHubPaginationTests
 
-    func testDiscoveryViewerTeamsAndKnownBatchesAreInFlightTogetherAtFour() async throws {
-        let known = Self.identities(45, lane: .authored)
+    func testDiscoveryViewerTeamsAndKnownBatchesAreInFlightTogetherAtEight() async throws {
+        let known = Self.identities(100, lane: .authored)
         let transport = RefreshReadTransport(known: known, lanes: [.authored: known])
         let probe = ConcurrentReadProbe(gate: { _ in true }, handler: transport.read)
         let limiter = GitHubReadLimiter()
 
         let refresh = Task { try await probe.fetcher(limiter: limiter).readRefresh(login: "rw", known: known, reusableViewerTeams: nil) }
-        await waitForCondition { probe.gatedRequests.count == 4 }
+        await waitForCondition { probe.gatedRequests.count == 8 }
         func chainReadsGated() -> Bool {
             let gated = probe.gatedRequests
-            return gated.contains { $0.query.contains("DiscoveryBounds") } && gated.contains { $0.query.contains("query ViewerTeams") }
+            return gated.contains { $0.query.contains("DiscoverPullRequests") } && gated.contains { $0.query.contains("query ViewerTeams") }
         }
         if !chainReadsGated() {
             // The waiting chain read takes the next free permit.
@@ -26,21 +26,21 @@ final class GitHubRefreshReadTests: XCTestCase {
         }
         let gated = probe.gatedRequests
         XCTAssertTrue(gated.contains { $0.query.contains("query ViewerTeams") })
-        XCTAssertTrue(gated.contains { $0.query.contains("DiscoveryBounds") })
+        XCTAssertTrue(gated.contains { $0.query.contains("DiscoverPullRequests") })
         XCTAssertTrue(gated.contains { $0.query.contains("CompletePullRequests") })
-        XCTAssertEqual(probe.inFlight, 4)
+        XCTAssertEqual(probe.inFlight, 8)
         probe.openGate()
         let read = try await refresh.value
 
-        XCTAssertEqual(read.pullRequests.count, 45)
-        XCTAssertEqual(probe.peakInFlight, 4)
+        XCTAssertEqual(read.pullRequests.count, 100)
+        XCTAssertEqual(probe.peakInFlight, 8)
     }
 
     func testNewPullRequestsHydrateAfterDiscoveryWhileAKnownBatchIsStillInFlight() async throws {
         let known = Self.identities(30, lane: .authored)
         let new = Self.identities(3, lane: .direct, prefix: "NEW")
         let transport = RefreshReadTransport(known: known + new, lanes: [.authored: known, .direct: new])
-        let knownBatch = GitHubQueryValue.strings(known.prefix(20).map(\.id))
+        let knownBatch = GitHubQueryValue.strings(known.prefix(10).map(\.id))
         let probe = ConcurrentReadProbe(gate: { $0.variables["ids"] == knownBatch }, handler: transport.read)
 
         let refresh = Task {
@@ -60,14 +60,99 @@ final class GitHubRefreshReadTests: XCTestCase {
         XCTAssertLessThan(newStart, knownEnd)
     }
 
+    func testAHydrationBatchReadsItsCommentsWhileDiscoveryAndAnotherBatchAreStillInFlight() async throws {
+        let known = Self.identities(20, lane: .authored)
+        let transport = RefreshReadTransport(known: known, lanes: [.authored: known], threadsPerPullRequest: 1)
+        let slowBatch = GitHubQueryValue.strings(known.suffix(10).map(\.id))
+        let probe = ConcurrentReadProbe(
+            gate: { $0.query.contains("DiscoverPullRequests") || $0.variables["ids"] == slowBatch },
+            handler: transport.read
+        )
+
+        let refresh = Task { try await probe.fetcher().readRefresh(login: "rw", known: known, reusableViewerTeams: []) }
+        await waitForCondition {
+            probe.events.contains { event in event.kind == .end && event.request.aliases.contains { $0.id == "PR_000_T0" } }
+        }
+        XCTAssertEqual(probe.gatedRequests.count, 2)
+        probe.openGate()
+        let read = try await refresh.value
+
+        XCTAssertEqual(read.pullRequests.map(\.pullRequest.commentActivityCount), Array(repeating: 1, count: 20))
+    }
+
+    func testCommentReadFailuresInTwoBatchesReportTheEarlierBatchForAnyArrivalOrder() async throws {
+        for earlierArrivesFirst in [true, false] {
+            let error = try await Self.errorOfTwoCommentReads(earlierArrivesFirst: earlierArrivesFirst) { isEarlier in
+                throw GitHubReadError.incompleteCoverage(isEarlier ? "earlier" : "later")
+            }
+            XCTAssertEqual(error, .incompleteCoverage("earlier"), "earlier arrives first: \(earlierArrivesFirst)")
+        }
+    }
+
+    func testAPageThatFailsToMergeIsReportedEvenWhenAnotherBatchFailedFirst() async throws {
+        for earlierArrivesFirst in [true, false] {
+            let error = try await Self.errorOfTwoCommentReads(earlierArrivesFirst: earlierArrivesFirst) { isEarlier in
+                guard isEarlier else {
+                    return Fixtures.json(["data": NSNull(), "errors": [["type": "INTERNAL", "message": "Something went wrong"]]])
+                }
+                // Every page says older comments exist but gives no cursor for them, which only merging notices.
+                var data: [String: Any] = [:]
+                for index in 0..<10 {
+                    var page = Fixtures.connection(total: 2, nodes: [Fixtures.comment("C\(index)")], previous: "older")
+                    var pageInfo = page["pageInfo"] as! [String: Any]
+                    pageInfo["startCursor"] = NSNull()
+                    page["pageInfo"] = pageInfo
+                    data["c\(index)"] = ["comments": page]
+                }
+                return Fixtures.json(["data": data])
+            }
+            XCTAssertEqual(error, .invalidPayload, "earlier arrives first: \(earlierArrivesFirst)")
+        }
+    }
+
+    /// Runs a refresh of two hydration batches whose comment reads are both on the wire, answers them with
+    /// `respond` in the given order, and returns the error that ends the refresh.
+    private static func errorOfTwoCommentReads(
+        earlierArrivesFirst: Bool,
+        respond: @escaping @Sendable (_ isEarlierBatch: Bool) throws -> Data
+    ) async throws -> GitHubReadError? {
+        let known = identities(20, lane: .authored)
+        let transport = RefreshReadTransport(known: known, lanes: [.authored: known], threadsPerPullRequest: 1)
+        @Sendable func isEarlier(_ request: GitHubFixtureServer.Request) -> Bool {
+            request.aliases.contains { $0.id == "PR_000_T0" }
+        }
+        let probe = ConcurrentReadProbe(gate: { !$0.aliases.isEmpty }) { query, variables in
+            let request = GitHubFixtureServer.Request(query: query, variables: variables)
+            guard request.aliases.isEmpty else { return try respond(isEarlier(request)) }
+            return try await transport.read(query: query, variables: variables)
+        }
+        let limiter = GitHubReadLimiter()
+        let refresh = Task {
+            try await probe.fetcher(limiter: limiter).readRefresh(login: "rw", known: known, reusableViewerTeams: [])
+        }
+        await waitForCondition { probe.gatedRequests.count == 2 && probe.inFlight == 2 }
+        probe.release { isEarlier($0) == earlierArrivesFirst }
+        await waitForCondition { limiter.isStopped && probe.inFlight == 1 }
+        // The first failure is recorded before the second response arrives.
+        try await Task.sleep(for: .milliseconds(20))
+        probe.openGate()
+        do {
+            _ = try await refresh.value
+            XCTFail("Expected the comment reads to fail the refresh")
+            return nil
+        } catch {
+            return error as? GitHubReadError
+        }
+    }
+
     func testDiscoveryReadsWaitForOnlyOnePermitBehindAQueueOfKnownBatches() async throws {
-        // 150 known PRs make 8 hydration batches. Discovery reads three pages: bounds, discovery and one search page.
+        // 150 known PRs make 15 hydration batches. Discovery reads two pages: the lanes' first pages and one search page.
         let known = Self.identities(150, lane: .authored)
         let transport = RefreshReadTransport(known: known, lanes: [.authored: known])
         let probe = ConcurrentReadProbe(gate: { $0.query.contains("CompletePullRequests") }, handler: transport.read)
         let limiter = GitHubReadLimiter()
         func isDiscoveryRead(_ request: GitHubFixtureServer.Request) -> Bool {
-            ["DiscoveryBounds", "DiscoverPullRequests", "SearchPullRequests"].contains { request.query.contains($0) }
+            ["DiscoverPullRequests", "SearchPullRequests"].contains { request.query.contains($0) }
         }
         func discoveryEvents(_ kind: ConcurrentReadProbe.Event.Kind) -> Int {
             probe.events.filter { $0.kind == kind && isDiscoveryRead($0.request) }.count
@@ -83,12 +168,12 @@ final class GitHubRefreshReadTests: XCTestCase {
         var releases = 0
         // Discovery reads seen starting so far. A read can start right after a release, before the next check.
         var seenStarts = 0
-        while discoveryEvents(.end) < 3 {
+        while discoveryEvents(.end) < 2 {
             // Wait until the next discovery read starts, or waits behind gated batches holding every permit.
             await waitForCondition {
                 discoveryEvents(.start) > seenStarts
-                    || (discoveryEvents(.end) == seenStarts && probe.gatedRequests.count == 4
-                        && limiter.waitingCount == 8 - hydrationStarts() + 1)
+                    || (discoveryEvents(.end) == seenStarts && probe.gatedRequests.count == 8
+                        && limiter.waitingCount == 15 - hydrationStarts() + 1)
             }
             if discoveryEvents(.start) > seenStarts {
                 seenStarts += 1
@@ -103,9 +188,9 @@ final class GitHubRefreshReadTests: XCTestCase {
         probe.openGate()
         _ = try await refresh.value
 
-        XCTAssertEqual(releasesBeforeEachRead.count, 3)
+        XCTAssertEqual(releasesBeforeEachRead.count, 2)
         XCTAssertLessThanOrEqual(releasesBeforeEachRead[0], 1)
-        XCTAssertEqual(Array(releasesBeforeEachRead.dropFirst()), [1, 1])
+        XCTAssertEqual(releasesBeforeEachRead[1], 1)
     }
 
     func testRefreshReadGivesTheSerialResultForAnyResponseOrder() async throws {
@@ -134,7 +219,7 @@ final class GitHubRefreshReadTests: XCTestCase {
             XCTAssertEqual(read.discovery, serial.discovery, "seed \(seed)")
             XCTAssertEqual(read.missingPullRequestIDs, serial.missingPullRequestIDs, "seed \(seed)")
             XCTAssertEqual(read.viewerTeams, serial.viewerTeams, "seed \(seed)")
-            XCTAssertLessThanOrEqual(probe.peakInFlight, 4)
+            XCTAssertLessThanOrEqual(probe.peakInFlight, 8)
         }
     }
 
@@ -200,9 +285,11 @@ final class GitHubRefreshReadTests: XCTestCase {
     }
 
     func testKnownBatchFailureStopsDiscoveryBeforeItsNextRead() async throws {
-        let known = Self.identities(20, lane: .authored)
-        let transport = RefreshReadTransport(known: known, lanes: [.authored: known])
-        let probe = ConcurrentReadProbe(gate: { $0.query.contains("DiscoveryBounds") }) { query, variables in
+        // The lane has 101 PRs, so discovery needs a second page.
+        let all = Self.identities(101, lane: .authored)
+        let known = Array(all.prefix(20))
+        let transport = RefreshReadTransport(known: known, lanes: [.authored: all])
+        let probe = ConcurrentReadProbe(gate: { $0.query.contains("DiscoverPullRequests") }) { query, variables in
             if query.contains("CompletePullRequests") {
                 guard case .strings(let ids) = variables["ids"] else { throw GitHubReadError.invalidPayload }
                 return Fixtures.json([
@@ -226,7 +313,7 @@ final class GitHubRefreshReadTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? GitHubReadError, .validation("Bad query."))
         }
-        XCTAssertFalse(probe.startedRequests.contains { $0.query.contains("DiscoverPullRequests") })
+        XCTAssertFalse(probe.startedRequests.contains { $0.query.contains("SearchPullRequests") })
     }
 
     func testCancellingTheRefreshTurnsAwayReadsWaitingForAPermit() async throws {
@@ -238,7 +325,7 @@ final class GitHubRefreshReadTests: XCTestCase {
         let refresh = Task {
             try await probe.fetcher(limiter: limiter).readRefresh(login: "rw", known: known, reusableViewerTeams: nil)
         }
-        await waitForCondition { probe.gatedRequests.count == 4 && limiter.waitingCount == 3 }
+        await waitForCondition { probe.gatedRequests.count == 8 && limiter.waitingCount == 4 }
         refresh.cancel()
         await waitForCondition { limiter.waitingCount == 0 }
         probe.openGate()
@@ -249,7 +336,7 @@ final class GitHubRefreshReadTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError, "\(error)")
         }
-        XCTAssertEqual(probe.startedRequests.count, 4)
+        XCTAssertEqual(probe.startedRequests.count, 8)
     }
 
     func testReusableViewerTeamsSkipTheTeamsRead() async throws {
@@ -302,13 +389,17 @@ private struct RefreshReadTransport: Sendable {
     init(
         known: [DiscoveredPullRequest],
         lanes: [GitHubDiscoveryLane: [DiscoveredPullRequest]],
+        threadsPerPullRequest: Int = 0,
         afterQuery: ((GitHubFixtureServer.Request, inout [String: Any]) -> Void)? = nil
     ) {
         let ids = Set(known.map(\.id) + lanes.values.flatMap { $0.map(\.id) })
             .filter { !$0.hasPrefix("GONE") }
         server = GitHubFixtureServer(
             pullRequests: ids.sorted().map { id in
-                GitHubPaginationTests.pullRequest(
+                if threadsPerPullRequest > 0 {
+                    return GitHubPaginationTests.threadedPullRequest(id, threads: threadsPerPullRequest)
+                }
+                return GitHubPaginationTests.pullRequest(
                     id: id,
                     comments: GitHubPaginationTests.connection(total: 1, nodes: [GitHubPaginationTests.comment("\(id)_C0")])
                 )
@@ -330,15 +421,6 @@ private struct RefreshReadTransport: Sendable {
             return Self.json(["data": ["viewer": ["organizations": [
                 "pageInfo": ["hasNextPage": false, "endCursor": NSNull()], "nodes": []
             ]]]])
-        }
-        if query.contains("query DiscoveryBounds") {
-            var data: [String: Any] = [:]
-            for lane in GitHubDiscoveryLane.allCases {
-                let sorted = (lanes[lane] ?? []).sorted { $0.createdAt < $1.createdAt }
-                data["\(lane.rawValue)Oldest"] = ["nodes": sorted.prefix(1).map(Self.node)]
-                data["\(lane.rawValue)Newest"] = ["nodes": sorted.suffix(1).map(Self.node)]
-            }
-            return Self.json(["data": data])
         }
         if query.contains("query DiscoverPullRequests") {
             var data: [String: Any] = [:]

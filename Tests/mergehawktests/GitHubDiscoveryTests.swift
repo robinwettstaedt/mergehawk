@@ -5,9 +5,6 @@ import XCTest
 final class GitHubDiscoveryTests: XCTestCase {
     func testInitialDiscoveryPageUsesAllFourRelationshipSelectors() async throws {
         let transport = DiscoveryTransport { query, variables in
-            if query.contains("DiscoveryBounds") {
-                return Self.boundsResponse(nonEmptyLanes: Set(GitHubDiscoveryLane.allCases))
-            }
 
             let expectedSelectors: [GitHubDiscoveryLane: String] = [
                 .authored: "author:rw",
@@ -19,7 +16,7 @@ final class GitHubDiscoveryTests: XCTestCase {
                 let laneQuery = Self.query(for: lane, variables: variables)
                 XCTAssertTrue(laneQuery.contains("is:open is:pr"))
                 XCTAssertTrue(laneQuery.contains(try XCTUnwrap(expectedSelectors[lane])))
-                XCTAssertTrue(laneQuery.contains("created:"))
+                XCTAssertFalse(laneQuery.contains("created:"))
             }
             return Self.pageResponse(activeLanes: [], count: 0, nodes: [])
         }
@@ -27,14 +24,11 @@ final class GitHubDiscoveryTests: XCTestCase {
         let result = try await Self.fetcher(transport).discover(login: "rw")
 
         XCTAssertTrue(result.pullRequests.isEmpty)
-        XCTAssertEqual(transport.readCount, 2)
+        XCTAssertEqual(transport.readCount, 1)
     }
 
     func testDeduplicatesAcrossRelationshipLanesAndUnionsFlags() async throws {
         let transport = DiscoveryTransport { query, variables in
-            if query.contains("DiscoveryBounds") {
-                return Self.boundsResponse(nonEmptyLanes: Set(GitHubDiscoveryLane.allCases))
-            }
             let node = Self.node(id: "PR_SHARED", number: 7)
             return Self.pageResponse(activeLanes: Set(GitHubDiscoveryLane.allCases), count: 1, nodes: [node])
         }
@@ -49,11 +43,8 @@ final class GitHubDiscoveryTests: XCTestCase {
         XCTAssertTrue(result.pullRequests[0].isTeamRequested)
     }
 
-    func testLaneEmptyAtBoundsQueryStillReturnsPRsCreatedSince() async throws {
+    func testLaneBelowTheResultLimitIsCoveredWithoutACreationRange() async throws {
         let transport = DiscoveryTransport { query, variables in
-            if query.contains("DiscoveryBounds") {
-                return Self.boundsResponse(nonEmptyLanes: [])
-            }
             XCTAssertFalse(Self.query(for: .direct, variables: variables).contains("created:"))
             return Self.pageResponse(activeLanes: [.direct], count: 1, nodes: [Self.node(id: "PR_NEW", number: 9, second: 5)])
         }
@@ -63,14 +54,11 @@ final class GitHubDiscoveryTests: XCTestCase {
         XCTAssertEqual(result.pullRequests.map(\.id), ["PR_NEW"])
         XCTAssertTrue(result.pullRequests[0].isDirectlyRequested)
         XCTAssertEqual(result.coveredIntervals[.direct], [5...5])
-        XCTAssertEqual(transport.readCount, 2)
+        XCTAssertEqual(transport.readCount, 1)
     }
 
     func testPaginatesBeyondFirstHundredWithAdvancingCursor() async throws {
         let transport = DiscoveryTransport { query, variables in
-            if query.contains("DiscoveryBounds") {
-                return Self.boundsResponse(nonEmptyLanes: [.authored])
-            }
             let cursor = Self.cursor(for: .authored, variables: variables)
             let nodes: [[String: Any]]
             let hasNext: Bool
@@ -87,7 +75,7 @@ final class GitHubDiscoveryTests: XCTestCase {
         let result = try await Self.fetcher(transport).discover(login: "rw")
 
         XCTAssertEqual(result.pullRequests.count, 125)
-        XCTAssertEqual(transport.readCount, 3)
+        XCTAssertEqual(transport.readCount, 2)
     }
 
     func testOverCapRangeSplitsIntoDisjointWholeSecondLeaves() async throws {
@@ -96,7 +84,7 @@ final class GitHubDiscoveryTests: XCTestCase {
                 return Self.boundsResponse(nonEmptyLanes: [.authored], oldest: 0, newest: 3)
             }
             let queryValue = Self.query(for: .authored, variables: variables)
-            if queryValue.contains("created:>=1970-01-01T00:00:00Z") {
+            if !queryValue.contains("created:") {
                 return Self.pageResponse(active: .authored, count: 1_001, nodes: [], hasNext: false)
             }
             if queryValue.contains("00:00:00Z..1970-01-01T00:00:01Z") {
@@ -109,6 +97,28 @@ final class GitHubDiscoveryTests: XCTestCase {
 
         XCTAssertEqual(Set(result.pullRequests.map(\.id)), ["LOW", "HIGH"])
         XCTAssertEqual(result.coveredIntervals[.authored], [0...1, 2...3])
+    }
+
+    func testLanesOverTheCapShareOneBoundsRead() async throws {
+        let boundsReads = LockedBox(0)
+        let transport = DiscoveryTransport { query, variables in
+            if query.contains("DiscoveryBounds") {
+                boundsReads.increment()
+                return Self.boundsResponse(nonEmptyLanes: [.authored, .team], oldest: 0, newest: 3)
+            }
+            for lane in [GitHubDiscoveryLane.authored, .team] {
+                let laneQuery = Self.query(for: lane, variables: variables)
+                guard laneQuery.contains("created:") else { continue }
+                let id = lane.rawValue + (laneQuery.contains("..") ? "_low" : "_high")
+                return Self.pageResponse(active: lane, count: 1, nodes: [Self.node(id: id, number: 1)], hasNext: false)
+            }
+            return Self.pageResponse(activeLanes: [.authored, .team], count: 1_001, nodes: [])
+        }
+
+        let result = try await Self.fetcher(transport).discover(login: "rw")
+
+        XCTAssertEqual(Set(result.pullRequests.map(\.id)), ["authored_low", "authored_high", "team_low", "team_high"])
+        XCTAssertEqual(boundsReads.value, 1)
     }
 
     func testSingleSecondOverCapAndNonAdvancingCursorFailExplicitly() async throws {
@@ -168,13 +178,8 @@ final class GitHubDiscoveryTests: XCTestCase {
         XCTAssertEqual(ids, ["LOW", "HIGH"])
     }
 
-    func testDiscoveryKeepsStartBoundsAndAcceptsClosingResultsAboveFinalCount() async throws {
+    func testDiscoveryAcceptsClosingResultsAboveFinalCount() async throws {
         let transport = DiscoveryTransport { query, variables in
-            if query.contains("DiscoveryBounds") {
-                return Self.boundsResponse(nonEmptyLanes: [.authored], oldest: 0, newest: 10)
-            }
-            let bounded = Self.query(for: .authored, variables: variables)
-            XCTAssertTrue(bounded.contains("created:>=1970-01-01T00:00:00Z"))
             let cursor = Self.cursor(for: .authored, variables: variables)
             if cursor == nil {
                 return Self.pageResponse(
@@ -200,9 +205,6 @@ final class GitHubDiscoveryTests: XCTestCase {
     func testDiscoveryRetriesAnUndercountLeafOnce() async throws {
         let attempts = LockedBox(0)
         let transport = DiscoveryTransport { query, _ in
-            if query.contains("DiscoveryBounds") {
-                return Self.boundsResponse(nonEmptyLanes: [.authored])
-            }
             let attempt = attempts.increment()
             return Self.pageResponse(
                 active: .authored,
@@ -227,7 +229,7 @@ final class GitHubDiscoveryTests: XCTestCase {
                 return Self.boundsResponse(nonEmptyLanes: [.authored], oldest: 0, newest: 3)
             }
             let queryValue = Self.query(for: .authored, variables: variables)
-            if queryValue.contains("created:>=1970-01-01T00:00:00Z") {
+            if !queryValue.contains("created:") {
                 let read = fullIntervalReads.increment()
                 if read == 1 {
                     return Self.pageResponse(

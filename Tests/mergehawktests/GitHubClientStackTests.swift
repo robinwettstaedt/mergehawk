@@ -212,7 +212,6 @@ final class GitHubClientStackTests: XCTestCase {
                 recorder.recordTeamQuery("ViewerTeams")
                 return response(viewerTeams(), request)
             }
-            if query.contains("DiscoveryBounds") { return response(emptyBounds(), request) }
             if query.contains("DiscoverPullRequests") { return response(emptyDiscovery(), request) }
             if query.contains("CompletePullRequests") {
                 let ids = graphQLVariables(request)["ids"] as? [String] ?? []
@@ -340,15 +339,6 @@ final class GitHubClientStackTests: XCTestCase {
             "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
             "nodes": [["login": "acme", "teams": ["pageInfo": ["hasNextPage": false, "endCursor": NSNull()], "nodes": []]]]
         ]]]])
-    }
-
-    private static func emptyBounds() -> Data {
-        var object: [String: Any] = [:]
-        for lane in GitHubDiscoveryLane.allCases {
-            object["\(lane.rawValue)Oldest"] = ["nodes": []]
-            object["\(lane.rawValue)Newest"] = ["nodes": []]
-        }
-        return json(["data": object])
     }
 
     private static func emptyDiscovery() -> Data {

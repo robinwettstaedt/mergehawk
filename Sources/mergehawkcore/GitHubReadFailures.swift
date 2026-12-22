@@ -22,7 +22,7 @@ struct GitHubReadOrder: Comparable, Hashable, Sendable {
     }
 
     let phase: Phase
-    /// The batch index within the phase, or within its round for continuation.
+    /// The batch index within the phase. For continuation, ordered by hydration batch, then by batch in its round.
     let index: Int
 
     init(_ phase: Phase, _ index: Int = 0) {

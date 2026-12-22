@@ -683,14 +683,14 @@ final class AtomicRefreshTests: XCTestCase {
             patGitHubClientFactory: { GitHubClient(token: $0, session: session) }
         )
 
-        await waitUntil { transport.boundsRequestDates.count == 1 }
+        await waitUntil { transport.discoveryRequestDates.count == 1 }
         try? await Task.sleep(for: .milliseconds(60))
-        XCTAssertEqual(transport.boundsRequestDates.count, 1)
+        XCTAssertEqual(transport.discoveryRequestDates.count, 1)
         await waitUntil(timeout: 0.6) {
-            transport.boundsRequestDates.count >= 2 && controller.state.authStatus == .signedIn
+            transport.discoveryRequestDates.count >= 2 && controller.state.authStatus == .signedIn
         }
 
-        let requestDates = transport.boundsRequestDates
+        let requestDates = transport.discoveryRequestDates
         XCTAssertGreaterThanOrEqual(requestDates[1].timeIntervalSince(requestDates[0]), 0.14)
         XCTAssertEqual(controller.state.authStatus, .signedIn)
     }
@@ -1989,13 +1989,13 @@ private final class RateLimitedGitHubProvider: GitHubProviding {
 private final class AtomicRateLimitTransport: @unchecked Sendable {
     private let lock = NSLock()
     private let retryAfter: TimeInterval
-    private var storedBoundsRequestDates: [Date] = []
+    private var storedDiscoveryRequestDates: [Date] = []
 
     init(retryAfter: TimeInterval) {
         self.retryAfter = retryAfter
     }
 
-    var boundsRequestDates: [Date] { lock.withLock { storedBoundsRequestDates } }
+    var discoveryRequestDates: [Date] { lock.withLock { storedDiscoveryRequestDates } }
 
     func response(for request: URLRequest) throws -> (Data, HTTPURLResponse) {
         if request.url?.path == "/user" {
@@ -2007,7 +2007,7 @@ private final class AtomicRateLimitTransport: @unchecked Sendable {
         guard request.url?.path == "/graphql" else {
             return response(Self.json(["message": "unexpected"]), request, status: 404)
         }
-        // The budget read starts every refresh. Every refresh sends one DiscoveryBounds query, which may run
+        // The budget read starts every refresh. Every refresh sends one DiscoverPullRequests query, which may run
         // alongside other reads. Those queries count, and the first one is refused.
         let query = Self.graphQLQuery(request)
         if query == GitHubClient.budgetReadQuery {
@@ -2018,10 +2018,10 @@ private final class AtomicRateLimitTransport: @unchecked Sendable {
                 "X-RateLimit-Reset": "\(Int(Date().addingTimeInterval(3_600).timeIntervalSince1970))"
             ])
         }
-        if query.contains("DiscoveryBounds") {
+        if query.contains("DiscoverPullRequests") {
             let requestNumber = lock.withLock { () -> Int in
-                storedBoundsRequestDates.append(Date())
-                return storedBoundsRequestDates.count
+                storedDiscoveryRequestDates.append(Date())
+                return storedDiscoveryRequestDates.count
             }
             if requestNumber == 1 {
                 return response(
@@ -2036,14 +2036,6 @@ private final class AtomicRateLimitTransport: @unchecked Sendable {
                 "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
                 "nodes": []
             ]]]]), request)
-        }
-        if query.contains("DiscoveryBounds") {
-            var data: [String: Any] = [:]
-            for lane in GitHubDiscoveryLane.allCases {
-                data["\(lane.rawValue)Oldest"] = ["nodes": []]
-                data["\(lane.rawValue)Newest"] = ["nodes": []]
-            }
-            return response(Self.json(["data": data]), request)
         }
         if query.contains("DiscoverPullRequests") {
             var data: [String: Any] = [:]

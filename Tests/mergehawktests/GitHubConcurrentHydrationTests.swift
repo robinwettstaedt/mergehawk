@@ -8,21 +8,21 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
 
     // MARK: Hydration first pages
 
-    func testEightHydrationBatchesPeakAtFourReadsInFlight() async throws {
+    func testSixteenHydrationBatchesPeakAtEightReadsInFlight() async throws {
         let server = GitHubFixtureServer(pullRequests: Self.plainPullRequests(160))
         let probe = ConcurrentReadProbe(server: server, seed: 1, maxDelayMilliseconds: 5) { _ in true }
         let limiter = GitHubReadLimiter()
         let fetcher = probe.fetcher(limiter: limiter)
 
         let hydration = Task { try await fetcher.hydrate(Self.discoveries(160), login: "rw") }
-        await waitForCondition { probe.gatedRequests.count == 4 && limiter.waitingCount == 4 }
-        XCTAssertEqual(probe.peakInFlight, 4)
+        await waitForCondition { probe.gatedRequests.count == 8 && limiter.waitingCount == 8 }
+        XCTAssertEqual(probe.peakInFlight, 8)
         probe.openGate()
         let hydrated = try await hydration.value
 
         XCTAssertEqual(hydrated.count, 160)
-        XCTAssertEqual(probe.startedRequests.filter { $0.query.contains("CompletePullRequests") }.count, 8)
-        XCTAssertEqual(probe.peakInFlight, 4)
+        XCTAssertEqual(probe.startedRequests.filter { $0.query.contains("CompletePullRequests") }.count, 16)
+        XCTAssertEqual(probe.peakInFlight, 8)
     }
 
     func testHydrationGivesTheSameResultForAnyResponseOrder() async throws {
@@ -41,7 +41,7 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
 
             XCTAssertEqual(try GitHubHydrationGoldenTests.normalizedJSON(hydrated.map(\.pullRequest)), expected, "seed \(seed)")
             XCTAssertEqual(hydrated.map(\.pullRequest.id), serial.map(\.pullRequest.id), "seed \(seed)")
-            XCTAssertLessThanOrEqual(probe.peakInFlight, 4)
+            XCTAssertLessThanOrEqual(probe.peakInFlight, 8)
         }
     }
 
@@ -69,7 +69,7 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
             try GitHubHydrationGoldenTests.normalizedJSON(plain.map(\.pullRequest))
         )
         XCTAssertEqual(probe.startedRequests.filter { $0.variables["ids"] == .strings(["PR_007"]) }.count, 1)
-        XCTAssertLessThanOrEqual(probe.peakInFlight, 4)
+        XCTAssertLessThanOrEqual(probe.peakInFlight, 8)
     }
 
     func testFailingBatchTurnsAwayQueuedBatchesWhileBatchesInFlightFinish() async throws {
@@ -83,7 +83,7 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
         }
         let limiter = GitHubReadLimiter()
         let hydration = Task { try await probe.fetcher(limiter: limiter).hydrate(Self.discoveries(160), login: "rw") }
-        await waitForCondition { probe.gatedRequests.count == 4 && limiter.waitingCount == 4 }
+        await waitForCondition { probe.gatedRequests.count == 8 && limiter.waitingCount == 8 }
 
         let failing = try XCTUnwrap(probe.gatedRequests.first)
         guard case .strings(let ids) = failing.variables["ids"] else { return XCTFail("No hydration IDs") }
@@ -98,8 +98,8 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? GitHubReadError, .invalidPayload)
         }
-        XCTAssertEqual(probe.startedRequests.count, 4)
-        XCTAssertEqual(probe.events.filter { $0.kind == .end }.count, 4)
+        XCTAssertEqual(probe.startedRequests.count, 8)
+        XCTAssertEqual(probe.events.filter { $0.kind == .end }.count, 8)
         XCTAssertEqual(limiter.waitingCount, 0)
     }
 
@@ -116,9 +116,9 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
         }
         let limiter = GitHubReadLimiter()
         let hydration = Task { try await probe.fetcher(limiter: limiter).hydrate(Self.discoveries(40), login: "rw") }
-        await waitForCondition { probe.gatedRequests.count == 2 }
+        await waitForCondition { probe.gatedRequests.count == 4 }
 
-        probe.release { $0.variables["ids"] != .strings((0..<20).map(Self.id)) }
+        probe.release { $0.variables["ids"] != .strings((0..<10).map(Self.id)) }
         await waitForCondition { limiter.isStopped }
         probe.openGate()
 
@@ -147,7 +147,7 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
             data["nodes"] = nodes
             response["data"] = data
         })
-        let laterBatch = GitHubQueryValue.strings((20..<40).map(Self.id))
+        let laterBatch = GitHubQueryValue.strings((20..<30).map(Self.id))
         let probe = ConcurrentReadProbe(server: server) { $0.variables["ids"] == laterBatch }
         let limiter = GitHubReadLimiter()
         let hydration = Task { try await probe.fetcher(limiter: limiter).hydrate(Self.discoveries(40), login: "rw") }
@@ -200,11 +200,15 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
         let restarted = LockedBox(false)
         func server() -> GitHubFixtureServer {
             var pullRequests = [Fixtures.threadedPullRequest("R", threads: 250) { $0 == 249 ? 15 : 0 }]
-            pullRequests += (1...25).map { index in
+            pullRequests += (1...9).map { index in
                 let id = String(format: "X%02d", index)
                 return Fixtures.pullRequest(
                     id: id,
-                    comments: Fixtures.connection(total: 111, nodes: (0..<111).map { Fixtures.comment("\(id)_C\($0)") })
+                    comments: Fixtures.connection(total: 111, nodes: (0..<111).map { Fixtures.comment("\(id)_C\($0)") }),
+                    reviews: Fixtures.connection(total: 111, nodes: (0..<111).map {
+                        Fixtures.review("\(id)_R\($0)", state: "COMMENTED")
+                    }),
+                    assignees: Fixtures.connection(total: 121, nodes: (0..<121).map { Fixtures.user("\(id)_A\($0)") })
                 )
             }
             let deleted = LockedBox(false)
@@ -228,7 +232,7 @@ final class GitHubConcurrentHydrationTests: XCTestCase {
                 }
             )
         }
-        let discoveries = [Fixtures.discovery(id: "R")] + (1...25).map { Fixtures.discovery(id: String(format: "X%02d", $0)) }
+        let discoveries = [Fixtures.discovery(id: "R")] + (1...9).map { Fixtures.discovery(id: String(format: "X%02d", $0)) }
         let serial = try await ConcurrentReadProbe(server: server()).fetcher(capacity: 1).hydrate(discoveries, login: "rw")
         XCTAssertTrue(restarted.value)
         let probe = ConcurrentReadProbe(server: server(), seed: 7, maxDelayMilliseconds: 3)
