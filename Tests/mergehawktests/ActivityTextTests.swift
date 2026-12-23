@@ -153,7 +153,7 @@ final class ActivityTextTests: XCTestCase {
             // Both text reads are in flight before either is answered.
             let probe = ConcurrentReadProbe(
                 seed: seed, maxDelayMilliseconds: 5, gate: { $0.query.contains("query ActivityText") }
-            ) { query, variables in try await Self.read(server, query: query, variables: variables) }
+            ) { query, variables in try await Self.answer(server, query: query, variables: variables) }
             let refresh = Task {
                 try await probe.fetcher().readRefresh(
                     login: "rw", known: known, savedTextFacts: Self.unrelatedFacts, reusableViewerTeams: []
@@ -209,7 +209,7 @@ final class ActivityTextTests: XCTestCase {
         saved: [String: ActivityTextFacts]
     ) async throws -> PullRequest {
         let read = try await GitHubPullRequestFetcher(read: { query, variables in
-            try await read(server, query: query, variables: variables)
+            try await Self.answer(server, query: query, variables: variables)
         }).readRefresh(
             login: "rw", known: [Fixtures.discovery(id: "PR")], savedTextFacts: saved, reusableViewerTeams: []
         )
@@ -217,7 +217,7 @@ final class ActivityTextTests: XCTestCase {
     }
 
     /// Discovery finds nothing, so the known PRs are the only ones.
-    private static func read(
+    private static func answer(
         _ server: GitHubFixtureServer,
         query: String,
         variables: [String: GitHubQueryValue]
