@@ -60,6 +60,28 @@ final class RefreshGoldenTests: XCTestCase {
         XCTAssertEqual(outcome.graphQLRequests, Self.reusedTeamsRequests)
     }
 
+    func testRefreshWithSavedTextFactsReadsNoTextAndMatchesTheSerialRead() async throws {
+        let first = try await RefreshGoldenFixture(includesNewPullRequests: false).refresh(reusesViewerTeams: false)
+        let saved = Dictionary(uniqueKeysWithValues: (first.result.activePullRequests + first.result.retiringPullRequests).map {
+            ($0.id, PRActivityDetector.processedActivity(for: $0))
+        })
+
+        for seed in UInt64(1)...5 {
+            let steady = try await RefreshGoldenFixture(includesNewPullRequests: false, processedActivity: saved)
+                .refresh(reusesViewerTeams: false, seed: seed)
+            XCTAssertEqual(steady.hash, Self.steadyStateHash, "seed \(seed)")
+            XCTAssertEqual(steady.graphQLRequests, Self.steadyStateRequests, "seed \(seed)")
+            XCTAssertFalse(steady.queries.contains { $0.contains("bodyHTML") || $0.contains("bodyText") }, "seed \(seed)")
+        }
+
+        let withNew = try await RefreshGoldenFixture(includesNewPullRequests: true, processedActivity: saved)
+            .refresh(reusesViewerTeams: false)
+        XCTAssertEqual(withNew.hash, Self.newPullRequestsHash)
+        XCTAssertEqual(withNew.graphQLRequests, Self.newPullRequestsRequests)
+        // Only the new PRs' own read has text.
+        XCTAssertEqual(withNew.queries.filter { $0.contains("bodyHTML") }.count, 1)
+    }
+
     /// The fixture's cases each reach the result: the rechecked team PR stays active, the merged PR retires, the
     /// 404 PR retires quietly, both stacks are read, and the deleted thread and restarted thread list leave
     /// complete activity.
@@ -91,7 +113,9 @@ struct RefreshGoldenFixture {
         let result: CompletePullRequestFetchResult
         let hash: String
         let graphQLRequests: Int
-        let queryNames: [String]
+        let queries: [String]
+
+        var queryNames: [String] { queries.map(RefreshGoldenFixture.queryName) }
     }
 
     private typealias Fixtures = GitHubPaginationTests
@@ -99,6 +123,8 @@ struct RefreshGoldenFixture {
     static let viewerTeam = ViewerTeam(team: TeamReference(id: "T_DEV", organization: "acme", slug: "developers"))
 
     let includesNewPullRequests: Bool
+    /// The previous refresh's activity records. Nil gives every PR a record without text facts.
+    var processedActivity: [String: ProcessedPullRequestActivity]?
 
     private struct Spec {
         let id: String
@@ -138,7 +164,7 @@ struct RefreshGoldenFixture {
                 pullRequests: pullRequests, events: [], syncedAt: Date(timeIntervalSince1970: 0), source: .github,
                 account: GitHubAccount(login: "rw"), authStatus: .signedIn
             ),
-            processedActivityByPullRequestID: Dictionary(uniqueKeysWithValues: pullRequests.map {
+            processedActivityByPullRequestID: processedActivity ?? Dictionary(uniqueKeysWithValues: pullRequests.map {
                 ($0.id, ProcessedPullRequestActivity(pullRequestID: $0.id))
             })
         )
@@ -148,10 +174,10 @@ struct RefreshGoldenFixture {
     /// response by up to 10 ms, keyed on the seed and the request's content as `ConcurrentReadProbe` does.
     func refresh(reusesViewerTeams: Bool, seed: UInt64? = nil) async throws -> Outcome {
         let server = makeServer()
-        let queryNames = LockedBox<[String]>([])
+        let queries = LockedBox<[String]>([])
         let discovered = known + new
         RefreshGoldenURLProtocol.handler = { request in
-            try respond(to: request, server: server, discovered: discovered, queryNames: queryNames)
+            try respond(to: request, server: server, discovered: discovered, queries: queries)
         }
         RefreshGoldenURLProtocol.delay = seed.map { seed in
             { request in
@@ -177,8 +203,8 @@ struct RefreshGoldenFixture {
         return Outcome(
             result: result,
             hash: try Self.hash(result),
-            graphQLRequests: queryNames.value.count,
-            queryNames: queryNames.value
+            graphQLRequests: queries.value.count,
+            queries: queries.value
         )
     }
 
@@ -341,7 +367,7 @@ struct RefreshGoldenFixture {
         to request: URLRequest,
         server: GitHubFixtureServer,
         discovered: [Spec],
-        queryNames: LockedBox<[String]>
+        queries: LockedBox<[String]>
     ) throws -> (Data, HTTPURLResponse) {
         switch request.url?.path {
         case "/user":
@@ -358,10 +384,13 @@ struct RefreshGoldenFixture {
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let query = object["query"] as? String ?? ""
         let variables = Self.queryValues(object["variables"] as? [String: Any] ?? [:])
-        let name = query.range(of: "query ").map { String(query[$0.upperBound...].prefix { $0.isLetter }) } ?? query
-        queryNames.withValue { $0.append(name) }
+        queries.withValue { $0.append(query) }
 
         return (try answerGraphQL(query: query, variables: variables, server: server, discovered: discovered), Self.http(request))
+    }
+
+    private static func queryName(_ query: String) -> String {
+        query.range(of: "query ").map { String(query[$0.upperBound...].prefix { $0.isLetter }) } ?? query
     }
 
     /// Answers one GraphQL query from its content.
@@ -371,7 +400,8 @@ struct RefreshGoldenFixture {
         server: GitHubFixtureServer,
         discovered: [Spec]
     ) throws -> Data {
-        if query.contains("query CompletePullRequests") || query.contains("query ContinuePullRequestConnections") {
+        if query.contains("query CompletePullRequests") || query.contains("query ContinuePullRequestConnections")
+            || query.contains("query ActivityText") {
             return try server.respond(query: query, variables: variables)
         }
         if query.contains("query ViewerTeams") {

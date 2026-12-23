@@ -1,5 +1,20 @@
 import Foundation
 
+/// What the text of one comment or review said when MergeHawk last read it.
+public struct ActivityTextFacts: Codable, Equatable, Sendable {
+    /// GitHub changes this value on every edit, so the facts hold while it stays the same.
+    public let updatedAt: Date
+    public let mentionsViewer: Bool
+    /// Always false for comments, which don't record it.
+    public let hasSummaryText: Bool
+
+    public init(updatedAt: Date, mentionsViewer: Bool, hasSummaryText: Bool = false) {
+        self.updatedAt = updatedAt
+        self.mentionsViewer = mentionsViewer
+        self.hasSummaryText = hasSummaryText
+    }
+}
+
 public struct ProcessedPullRequestActivity: Codable, Equatable, Sendable {
     public let pullRequestID: String
     public var commentIDs: Set<String>
@@ -10,19 +25,24 @@ public struct ProcessedPullRequestActivity: Codable, Equatable, Sendable {
     /// Published comments and comment-only review summaries that mentioned the viewer at the last refresh.
     /// Nil means the record predates mention observation, so current mentions become a quiet baseline.
     public var mentioningActivityIDs: Set<String>?
+    /// By comment and review ID, so the next refresh reads only new and edited texts. Nil when the record predates
+    /// these facts.
+    public var textFactsByActivityID: [String: ActivityTextFacts]?
 
     public init(
         pullRequestID: String,
         commentIDs: Set<String> = [],
         submittedReviewIDs: Set<String> = [],
         processedThrough: Date? = nil,
-        mentioningActivityIDs: Set<String>? = nil
+        mentioningActivityIDs: Set<String>? = nil,
+        textFactsByActivityID: [String: ActivityTextFacts]? = nil
     ) {
         self.pullRequestID = pullRequestID
         self.commentIDs = commentIDs
         self.submittedReviewIDs = submittedReviewIDs
         self.processedThrough = processedThrough
         self.mentioningActivityIDs = mentioningActivityIDs
+        self.textFactsByActivityID = textFactsByActivityID
     }
 
     /// The legacy cutoff compares publication time, so a comment drafted before it but published after stays new.

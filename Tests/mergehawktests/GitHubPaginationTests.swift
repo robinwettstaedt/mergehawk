@@ -988,7 +988,7 @@ final class GitHubPaginationTests: XCTestCase {
     }
 
     func testHydrationQuerySelectsOnlyTheStackID() {
-        XCTAssertTrue(GitHubPullRequestQueries.hydration.contains("stack { id }"))
+        XCTAssertTrue(GitHubPullRequestQueries.hydration(withText: true).contains("stack { id }"))
     }
 
     func testCompleteHydrationNormalizesEveryMergeableState() async throws {
@@ -1040,9 +1040,9 @@ final class GitHubPaginationTests: XCTestCase {
     }
 
     func testEveryActivityReadCarriesCommentContextWhileOpinionsStayLean() async throws {
-        let hydration = GitHubPullRequestQueries.hydration
-        XCTAssertTrue(hydration.contains("comments(last: 10) { \(GitHubPullRequestQueries.conversationCommentConnectionFields) }"))
-        XCTAssertTrue(hydration.contains("reviews(last: 10) { \(GitHubPullRequestQueries.fullReviewConnectionFields) }"))
+        let hydration = GitHubPullRequestQueries.hydration(withText: true)
+        XCTAssertTrue(hydration.contains("comments(last: 10) { \(GitHubPullRequestQueries.conversationCommentConnectionFields(withText: true)) }"))
+        XCTAssertTrue(hydration.contains("reviews(last: 10) { \(GitHubPullRequestQueries.fullReviewConnectionFields(withText: true)) }"))
         XCTAssertTrue(hydration.contains("latestOpinionatedReviews(last: 20) { \(GitHubPullRequestQueries.opinionatedReviewConnectionFields) }"))
         let opinions = try XCTUnwrap(Self.selection(in: hydration, from: "latestOpinionatedReviews", to: "reviewThreads"))
         XCTAssertFalse(opinions.contains("bodyHTML"))
@@ -1061,7 +1061,7 @@ final class GitHubPaginationTests: XCTestCase {
             }
             if query.contains("... on PullRequestReviewThread") {
                 XCTAssertTrue(query.contains(
-                    "comments(last: 10, before: $cursor0) { \(GitHubPullRequestQueries.inlineCommentConnectionFields) }"
+                    "comments(last: 10, before: $cursor0) { \(GitHubPullRequestQueries.inlineCommentConnectionFields(withText: true)) }"
                 ))
                 return Self.answer(query, variables) { alias in
                     alias.id == "T_OLD"
@@ -1073,8 +1073,8 @@ final class GitHubPaginationTests: XCTestCase {
                 }
             }
             let fields = [
-                ("c0:", "c1:", GitHubPullRequestQueries.conversationCommentConnectionFields),
-                ("c1:", "c2:", GitHubPullRequestQueries.fullReviewConnectionFields),
+                ("c0:", "c1:", GitHubPullRequestQueries.conversationCommentConnectionFields(withText: true)),
+                ("c1:", "c2:", GitHubPullRequestQueries.fullReviewConnectionFields(withText: true)),
                 ("c2:", "c3:", GitHubPullRequestQueries.opinionatedReviewConnectionFields),
                 ("c3:", "}\n}", GitHubPullRequestQueries.reviewThreadNodeFields),
             ]
@@ -1301,7 +1301,7 @@ final class GitHubPaginationTests: XCTestCase {
     // MARK: Separate thread-comment reads
 
     func testPullRequestReadAndThreadPagesSelectThreadsWithoutComments() async throws {
-        let hydration = GitHubPullRequestQueries.hydration
+        let hydration = GitHubPullRequestQueries.hydration(withText: true)
         XCTAssertTrue(hydration.contains(
             "reviewThreads(last: 100) { totalCount \(GitHubPullRequestQueries.pageInfoFields) nodes { id isResolved viewerCanResolve } }"
         ))

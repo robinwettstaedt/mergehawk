@@ -154,6 +154,8 @@ struct GitHubPullRequestFetcher: Sendable {
         var threadComments: [String: [String: GitHubPayloadComment]]
         var assignees: [String: GitHubPayloadUser]
         var reviewRequests: [String: GitHubPayloadReviewRequest]
+        /// For the comments and reviews of a PR read without text.
+        var textFacts: [String: ActivityTextFacts] = [:]
 
         init(payload: GitHubCompletePullRequestPayload) {
             self.payload = payload
@@ -332,7 +334,9 @@ struct GitHubPullRequestFetcher: Sendable {
     ) async throws -> [GitHubHydratedPullRequest] {
         let batches = try await runConcurrently(Self.hydrationChunks(discovered).enumerated().map { index, chunk in
             (GitHubReadOrder(.knownHydration, index), { @Sendable [self] in
-                try await readHydrationBatch(chunk.map(\.id), mayBeRefused: false, ordinal: index)
+                try await readHydrationBatch(
+                    chunk.map(\.id), mayBeRefused: false, ordinal: index, login: login, savedTextFacts: nil
+                )
             })
         })
         let combined = try combine(batches, refusedIsMissing: { _ in false })
@@ -347,13 +351,19 @@ struct GitHubPullRequestFetcher: Sendable {
     ///
     /// A PR discovery found takes its identity from discovery. A known PR discovery no longer finds keeps its
     /// `known` identity, and only for it does a refused node count as missing.
+    ///
+    /// `known` PRs are read without comment and review text. Only texts that `savedTextFacts` doesn't cover are then
+    /// read. New PRs, and all PRs when `savedTextFacts` is empty, include their texts right away.
     func readRefresh(
         login: String,
         known: [DiscoveredPullRequest],
+        savedTextFacts: [String: ActivityTextFacts] = [:],
         reusableViewerTeams: [ViewerTeam]?
     ) async throws -> GitHubRefreshRead {
         try await unwrappingRecordedFailure {
-            try await readRefreshRecorded(login: login, known: known, reusableViewerTeams: reusableViewerTeams)
+            try await readRefreshRecorded(
+                login: login, known: known, savedTextFacts: savedTextFacts, reusableViewerTeams: reusableViewerTeams
+            )
         }
     }
 
@@ -366,6 +376,7 @@ struct GitHubPullRequestFetcher: Sendable {
     private func readRefreshRecorded(
         login: String,
         known: [DiscoveredPullRequest],
+        savedTextFacts: [String: ActivityTextFacts],
         reusableViewerTeams: [ViewerTeam]?
     ) async throws -> GitHubRefreshRead {
         let knownByID = Dictionary(uniqueKeysWithValues: known.map { ($0.id, $0) })
@@ -383,14 +394,20 @@ struct GitHubPullRequestFetcher: Sendable {
             let newChunks = Self.hydrationChunks(discovery.pullRequests.filter { knownByID[$0.id] == nil })
             let newBatches = try await runConcurrently(newChunks.enumerated().map { index, chunk in
                 (GitHubReadOrder(.newHydration, index), { @Sendable [self] in
-                    try await readHydrationBatch(chunk.map(\.id), mayBeRefused: false, ordinal: knownChunks.count + index)
+                    try await readHydrationBatch(
+                        chunk.map(\.id), mayBeRefused: false, ordinal: knownChunks.count + index, login: login,
+                        savedTextFacts: nil
+                    )
                 })
             })
             return .discovery(discovery, newBatches: newBatches)
         }))
         for (index, chunk) in knownChunks.enumerated() {
             jobs.append((GitHubReadOrder(.knownHydration, index), { [self] in
-                .hydration(try await readHydrationBatch(chunk.map(\.id), mayBeRefused: true, ordinal: index))
+                .hydration(try await readHydrationBatch(
+                    chunk.map(\.id), mayBeRefused: true, ordinal: index, login: login,
+                    savedTextFacts: savedTextFacts.isEmpty ? nil : savedTextFacts
+                ))
             }))
         }
         var viewerTeams = reusableViewerTeams ?? []
@@ -464,6 +481,7 @@ struct GitHubPullRequestFetcher: Sendable {
     private func runContinuationRounds(
         _ accumulators: inout [String: HydrationAccumulator],
         queue initial: [Continuation],
+        withText: Bool,
         ordinal: Int
     ) async throws {
         var queue = initial
@@ -485,7 +503,7 @@ struct GitHubPullRequestFetcher: Sendable {
             let decodedBatches = try await runConcurrently(batches.enumerated().map { index, batch in
                 let order = ordinal * GitHubPullRequestQueries.continuationRoundWidth + index
                 return (GitHubReadOrder(.continuation, order), { @Sendable [self] in
-                    try await read(continuationQuery(batch), continuationVariables(batch)) { data in
+                    try await read(continuationQuery(batch, withText: withText), continuationVariables(batch)) { data in
                         try decodeContinuationPages(data, batch: batch, allowsScopedErrors: true)
                     }
                 })
@@ -514,7 +532,7 @@ struct GitHubPullRequestFetcher: Sendable {
                     let confirmingPRID: String? = if decoded.missingThreadIndices.contains(index),
                         case .threadComments(let prID, _) = item.kind { prID } else { nil }
                     let retried = try await read(
-                        continuationQuery([item], pullRequestID: confirmingPRID),
+                        continuationQuery([item], withText: withText, pullRequestID: confirmingPRID),
                         continuationVariables([item], pullRequestID: confirmingPRID)
                     ) { data -> ContinuationPage? in
                         if confirmingPRID != nil, try isDeletedThreadOfReadablePullRequest(data) { return nil }
@@ -639,10 +657,19 @@ struct GitHubPullRequestFetcher: Sendable {
     }
 
     /// Reads one hydration batch and every remaining page of its PRs. It touches no state shared with other batches.
-    private func readHydrationBatch(_ ids: [String], mayBeRefused: Bool, ordinal: Int) async throws -> HydrationBatch {
+    /// Nil `savedTextFacts` includes every text in these reads. Otherwise they leave text out, and the texts the
+    /// facts don't cover are read last.
+    private func readHydrationBatch(
+        _ ids: [String],
+        mayBeRefused: Bool,
+        ordinal: Int,
+        login: String,
+        savedTextFacts: [String: ActivityTextFacts]?
+    ) async throws -> HydrationBatch {
+        let withText = savedTextFacts == nil
         var batch = HydrationBatch()
         var continuations: [Continuation] = []
-        for (id, outcome) in try await readHydrationNodes(ids, mayBeRefused: mayBeRefused) {
+        for (id, outcome) in try await readHydrationNodes(ids, withText: withText, mayBeRefused: mayBeRefused) {
             switch outcome {
             case .node(let node, let connectionPages):
                 try storeHydrationNode(
@@ -657,8 +684,104 @@ struct GitHubPullRequestFetcher: Sendable {
                 batch.refusals.append((id, errors))
             }
         }
-        try await runContinuationRounds(&batch.accumulators, queue: continuations, ordinal: ordinal)
+        try await runContinuationRounds(
+            &batch.accumulators, queue: continuations, withText: withText, ordinal: ordinal
+        )
+        if let savedTextFacts {
+            try await resolveTextFacts(&batch.accumulators, saved: savedTextFacts, login: login, ordinal: ordinal)
+        }
         return batch
+    }
+
+    /// Gives every comment and submitted review of PRs read without text its facts: the saved ones while its
+    /// `updatedAt` is unchanged, otherwise from its text, read now.
+    private func resolveTextFacts(
+        _ accumulators: inout [String: HydrationAccumulator],
+        saved: [String: ActivityTextFacts],
+        login: String,
+        ordinal: Int
+    ) async throws {
+        var prIDsByUnreadID: [String: String] = [:]
+        for prID in accumulators.keys {
+            let accumulator = accumulators[prID]!
+            let comments = Array(accumulator.comments.values) + accumulator.threadComments.values.flatMap(\.values)
+            let activity = comments.map { ($0.id, $0.updatedAt) }
+                + accumulator.reviews.values.filter { submittedState(of: $0) != nil }.map { ($0.id, $0.updatedAt) }
+            for (id, updatedAt) in activity {
+                guard let updatedAt else { throw GitHubReadError.invalidPayload }
+                if let facts = saved[id], facts.updatedAt == (try parseDate(updatedAt)) {
+                    accumulators[prID]!.textFacts[id] = facts
+                } else {
+                    prIDsByUnreadID[id] = prID
+                }
+            }
+        }
+        let unreadIDs = prIDsByUnreadID.keys.sorted()
+        let batchSize = GitHubPullRequestQueries.activityTextBatchSize
+        let batches = stride(from: 0, to: unreadIDs.count, by: batchSize).map {
+            Array(unreadIDs[$0..<min($0 + batchSize, unreadIDs.count)])
+        }
+        let roundWidth = GitHubPullRequestQueries.continuationRoundWidth
+        for start in stride(from: 0, to: batches.count, by: roundWidth) {
+            let round = batches[start..<min(start + roundWidth, batches.count)]
+            let reads = try await runConcurrently(round.enumerated().map { index, ids in
+                (GitHubReadOrder(.activityText, ordinal * roundWidth + index), { @Sendable [self] in
+                    try await readActivityTexts(ids, allowsScopedErrors: true)
+                })
+            })
+            var texts = reads.flatMap(\.texts)
+            // Like a continuation round, texts with errors at their path are read once more after the whole round.
+            for failedIDs in reads.map(\.failedIDs) where !failedIDs.isEmpty {
+                texts += try await readActivityTexts(failedIDs, allowsScopedErrors: false).texts
+            }
+            for text in texts {
+                let prID = prIDsByUnreadID[text.id]!
+                let isReview = accumulators[prID]!.reviews[text.id] != nil
+                if isReview, text.bodyText == nil { throw GitHubReadError.invalidPayload }
+                accumulators[prID]!.textFacts[text.id] = ActivityTextFacts(
+                    updatedAt: try parseDate(text.updatedAt),
+                    mentionsViewer: try mentions(login, in: text.bodyHTML),
+                    hasSummaryText: text.bodyText.map(Self.hasText) ?? false
+                )
+            }
+        }
+    }
+
+    /// Reads the texts of `ids`. With `allowsScopedErrors`, IDs with errors at their path are returned as failed.
+    private func readActivityTexts(
+        _ ids: [String],
+        allowsScopedErrors: Bool
+    ) async throws -> (texts: [GitHubPayloadActivityText], failedIDs: [String]) {
+        try await read(GitHubPullRequestQueries.activityText, ["ids": .strings(ids)]) { data in
+            let raw = try rawHydrationResponse(data, expectedCount: ids.count)
+            if !allowsScopedErrors { try validate(errors: raw.errors) }
+            let failedIndices = try failedNodeIndices(raw.errors, count: ids.count)
+            let texts = try ids.indices.filter { !failedIndices.contains($0) }.map { index in
+                let node = try JSONSerialization.data(withJSONObject: raw.nodes[index], options: .fragmentsAllowed)
+                guard let text = try? decoder.decode(GitHubPayloadActivityText.self, from: node), text.id == ids[index] else {
+                    throw GitHubReadError.invalidPayload
+                }
+                return text
+            }
+            return (texts, failedIndices.sorted().map { ids[$0] })
+        }
+    }
+
+    /// The `nodes` positions that `errors` belong to. An error anywhere else fails the read.
+    private func failedNodeIndices(_ errors: [GitHubGraphQLErrorPayload], count: Int) throws -> Set<Int> {
+        var indices = Set<Int>()
+        for error in errors {
+            guard let path = error.path,
+                  path.count >= 2,
+                  path[0] == .field("nodes"),
+                  case .index(let index) = path[1],
+                  (0..<count).contains(index) else {
+                try validate(errors: errors)
+                throw GitHubReadError.invalidPayload
+            }
+            indices.insert(index)
+        }
+        return indices
     }
 
     /// Reads one hydration batch, then in index order the single-node retries of nodes with errors at their path.
@@ -666,22 +789,13 @@ struct GitHubPullRequestFetcher: Sendable {
     /// FORBIDDEN) as `.refused`; otherwise that refusal throws at once.
     private func readHydrationNodes(
         _ ids: [String],
+        withText: Bool,
         mayBeRefused: Bool
     ) async throws -> [(id: String, outcome: HydrationOutcome)] {
-        let batch = try await read(GitHubPullRequestQueries.hydration, ["ids": .strings(ids)]) { data in
+        let query = GitHubPullRequestQueries.hydration(withText: withText)
+        let batch = try await read(query, ["ids": .strings(ids)]) { data in
             let raw = try rawHydrationResponse(data, expectedCount: ids.count)
-            var failedIndices = Set<Int>()
-            for error in raw.errors {
-                guard let path = error.path,
-                      path.count >= 2,
-                      path[0] == .field("nodes"),
-                      case .index(let index) = path[1],
-                      ids.indices.contains(index) else {
-                    try validate(errors: raw.errors)
-                    throw GitHubReadError.invalidPayload
-                }
-                failedIndices.insert(index)
-            }
+            let failedIndices = try failedNodeIndices(raw.errors, count: ids.count)
             return try raw.nodes.enumerated().map { index, rawNode -> HydrationOutcome? in
                 if failedIndices.contains(index) { return nil }
                 guard let node = try decodeHydrationNode(rawNode) else { return .missing }
@@ -695,10 +809,7 @@ struct GitHubPullRequestFetcher: Sendable {
                 outcomes.append((ids[index], outcome))
                 continue
             }
-            outcomes.append((ids[index], try await read(
-                GitHubPullRequestQueries.hydration,
-                ["ids": .strings([ids[index]])]
-            ) { data -> HydrationOutcome in
+            outcomes.append((ids[index], try await read(query, ["ids": .strings([ids[index]])]) { data -> HydrationOutcome in
                 let retry = try rawHydrationResponse(data, expectedCount: 1)
                 if retry.nodes[0] is NSNull, !retry.errors.isEmpty,
                    retry.errors.allSatisfy({ $0.path == [.field("nodes"), .index(0)] }) {
@@ -996,12 +1107,12 @@ struct GitHubPullRequestFetcher: Sendable {
     }
 
     /// `pullRequestID` adds a `p` alias that reads only that PR's identity.
-    private func continuationQuery(_ batch: [Continuation], pullRequestID: String? = nil) -> String {
+    private func continuationQuery(_ batch: [Continuation], withText: Bool, pullRequestID: String? = nil) -> String {
         var declarations = batch.indices.flatMap { index in
             ["$id\(index): ID!", "$cursor\(index): String"]
         }
         var selections = batch.enumerated().map { index, continuation in
-            "c\(index): node(id: $id\(index)) { \(continuationSelection(for: continuation, cursor: "$cursor\(index)")) }"
+            "c\(index): node(id: $id\(index)) { \(continuationSelection(for: continuation, withText: withText, cursor: "$cursor\(index)")) }"
         }
         if pullRequestID != nil {
             declarations.append("$pr: ID!")
@@ -1010,13 +1121,13 @@ struct GitHubPullRequestFetcher: Sendable {
         return "query ContinuePullRequestConnections(\(declarations.joined(separator: ", "))) {\n\(selections.joined(separator: "\n"))\n}"
     }
 
-    private func continuationSelection(for continuation: Continuation, cursor: String) -> String {
+    private func continuationSelection(for continuation: Continuation, withText: Bool, cursor: String) -> String {
         let size = GitHubPullRequestQueries.continuationPageSize
         switch continuation.kind {
         case .comments:
-            return "... on PullRequest { comments(last: \(size), before: \(cursor)) { \(GitHubPullRequestQueries.conversationCommentConnectionFields) } }"
+            return "... on PullRequest { comments(last: \(size), before: \(cursor)) { \(GitHubPullRequestQueries.conversationCommentConnectionFields(withText: withText)) } }"
         case .reviews:
-            return "... on PullRequest { reviews(last: \(size), before: \(cursor)) { \(GitHubPullRequestQueries.fullReviewConnectionFields) } }"
+            return "... on PullRequest { reviews(last: \(size), before: \(cursor)) { \(GitHubPullRequestQueries.fullReviewConnectionFields(withText: withText)) } }"
         case .opinionatedReviews:
             return "... on PullRequest { latestOpinionatedReviews(last: \(size), before: \(cursor)) { \(GitHubPullRequestQueries.opinionatedReviewConnectionFields) } }"
         case .threads:
@@ -1037,7 +1148,7 @@ struct GitHubPullRequestFetcher: Sendable {
             """
         case .threadComments:
             let threadSize = continuation.before == nil ? GitHubPullRequestQueries.threadCommentFirstReadPageSize : size
-            return "... on PullRequestReviewThread { comments(last: \(threadSize), before: \(cursor)) { \(GitHubPullRequestQueries.inlineCommentConnectionFields) } }"
+            return "... on PullRequestReviewThread { comments(last: \(threadSize), before: \(cursor)) { \(GitHubPullRequestQueries.inlineCommentConnectionFields(withText: withText)) } }"
         }
     }
 
@@ -1264,29 +1375,36 @@ struct GitHubPullRequestFetcher: Sendable {
     ) throws -> PullRequest {
         let payload = value.payload
         let topLevelComments = try value.comments.values.map { comment in
-            try normalizeComment(comment, source: .pullRequest, threadID: nil, login: login)
+            try normalizeComment(
+                comment, source: .pullRequest, threadID: nil, readFacts: value.textFacts[comment.id], login: login
+            )
         }
         let threadComments = try value.threadComments
             .filter { value.threads[$0.key] != nil }
             .flatMap { threadID, comments in
                 try comments.values.map { comment in
-                    try normalizeComment(comment, source: .reviewThread, threadID: threadID, login: login)
+                    try normalizeComment(
+                        comment, source: .reviewThread, threadID: threadID, readFacts: value.textFacts[comment.id], login: login
+                    )
                 }
             }
         let allComments = (topLevelComments + threadComments).reduce(into: [String: PullRequestCommentActivity]()) {
             $0[$1.id] = $1
         }.values.sorted { $0.createdAt < $1.createdAt }
         let reviews = try value.reviews.values.compactMap { review -> PullRequestReview? in
-            let state: PullRequestReviewState?
-            switch review.state.uppercased() {
-            case "APPROVED": state = .approved
-            case "CHANGES_REQUESTED": state = .changesRequested
-            case "COMMENTED": state = .commented
-            default: state = nil
-            }
-            guard let submittedAt = review.submittedAt, let state else { return nil }
-            guard let bodyHTML = review.bodyHTML, let bodyText = review.bodyText, let updatedAt = review.updatedAt else {
-                throw GitHubReadError.invalidPayload
+            guard let state = submittedState(of: review), let submittedAt = review.submittedAt else { return nil }
+            let facts: ActivityTextFacts
+            if let saved = value.textFacts[review.id] {
+                facts = saved
+            } else {
+                guard let bodyHTML = review.bodyHTML, let bodyText = review.bodyText, let updatedAt = review.updatedAt else {
+                    throw GitHubReadError.invalidPayload
+                }
+                facts = ActivityTextFacts(
+                    updatedAt: try parseDate(updatedAt),
+                    mentionsViewer: try mentions(login, in: bodyHTML),
+                    hasSummaryText: Self.hasText(bodyText)
+                )
             }
             return PullRequestReview(
                 id: review.id,
@@ -1296,10 +1414,10 @@ struct GitHubPullRequestFetcher: Sendable {
                 author: review.author?.login,
                 authorIsBot: review.author?.isBot,
                 viewerDidAuthor: review.viewerDidAuthor,
-                updatedAt: try parseDate(updatedAt),
-                hasSummaryText: !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                updatedAt: facts.updatedAt,
+                hasSummaryText: facts.hasSummaryText,
                 // A decision's summary belongs to the decision, so only comment-only summaries are classified.
-                mentionsViewer: try state == .commented && mentions(login, in: bodyHTML)
+                mentionsViewer: state == .commented && facts.mentionsViewer
             )
         }.sorted { $0.submittedAt < $1.submittedAt }
         let actionableThreads = value.threads.values.filter { thread in
@@ -1355,16 +1473,40 @@ struct GitHubPullRequestFetcher: Sendable {
         )
     }
 
+    /// Nil for a review that isn't submitted or has another state, which stays out of the PR's reviews.
+    private func submittedState(of review: GitHubPayloadReview) -> PullRequestReviewState? {
+        guard review.submittedAt != nil else { return nil }
+        return switch review.state.uppercased() {
+        case "APPROVED": .approved
+        case "CHANGES_REQUESTED": .changesRequested
+        case "COMMENTED": .commented
+        default: nil
+        }
+    }
+
+    private static func hasText(_ bodyText: String) -> Bool {
+        !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// An inline comment's state decides publication: a pending comment is unpublished whatever timestamp the
     /// provider sends. A published comment without a publication time counts as published at creation.
     private func normalizeComment(
         _ comment: GitHubPayloadComment,
         source: PullRequestCommentActivity.Source,
         threadID: String?,
+        readFacts: ActivityTextFacts?,
         login: String
     ) throws -> PullRequestCommentActivity {
-        guard let bodyHTML = comment.bodyHTML, let updatedAt = comment.updatedAt else {
-            throw GitHubReadError.invalidPayload
+        let facts: ActivityTextFacts
+        if let readFacts {
+            facts = readFacts
+        } else {
+            guard let bodyHTML = comment.bodyHTML, let updatedAt = comment.updatedAt else {
+                throw GitHubReadError.invalidPayload
+            }
+            facts = ActivityTextFacts(
+                updatedAt: try parseDate(updatedAt), mentionsViewer: try mentions(login, in: bodyHTML)
+            )
         }
         let isPublished: Bool
         switch source {
@@ -1392,9 +1534,9 @@ struct GitHubPullRequestFetcher: Sendable {
             reviewId: source == .reviewThread ? comment.pullRequestReview?.id : nil,
             publishedAt: isPublished ? try comment.publishedAt.map(parseDate) ?? createdAt : nil,
             isPublished: isPublished,
-            updatedAt: try parseDate(updatedAt),
+            updatedAt: facts.updatedAt,
             threadId: threadID,
-            mentionsViewer: try mentions(login, in: bodyHTML)
+            mentionsViewer: facts.mentionsViewer
         )
     }
 

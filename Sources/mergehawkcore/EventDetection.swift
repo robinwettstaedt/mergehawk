@@ -97,7 +97,15 @@ public enum PRActivityDetector {
 
     /// Complete fetches return every comment and review, so the current IDs replace the previous record.
     public static func processedActivity(for current: PullRequest) -> ProcessedPullRequestActivity {
-        ProcessedPullRequestActivity(
+        let commentFacts = current.recentCommentActivities.map {
+            ($0.id, ActivityTextFacts(updatedAt: $0.updatedAt, mentionsViewer: $0.mentionsViewer))
+        }
+        let reviewFacts = current.recentReviews.map {
+            ($0.id, ActivityTextFacts(
+                updatedAt: $0.updatedAt, mentionsViewer: $0.mentionsViewer, hasSummaryText: $0.hasSummaryText
+            ))
+        }
+        return ProcessedPullRequestActivity(
             pullRequestID: current.id,
             commentIDs: Set(current.recentCommentActivities.map(\.id)),
             submittedReviewIDs: Set(current.recentReviews.map(\.id)),
@@ -108,7 +116,8 @@ public enum PRActivityDetector {
                 + current.recentReviews
                     .filter { isCommentSummary($0) && $0.mentionsViewer }
                     .map(\.id)
-            )
+            ),
+            textFactsByActivityID: Dictionary(commentFacts + reviewFacts, uniquingKeysWith: { first, _ in first })
         )
     }
 

@@ -27,8 +27,8 @@ struct GitHubPayloadUser: Decodable, Equatable, Sendable {
     }
 }
 
-/// A conversation comment or an inline review comment. Content and publication fields are requested for both;
-/// normalization rejects a node that lacks them instead of guessing.
+/// A conversation comment or an inline review comment. Publication fields are requested for both, and `bodyHTML`
+/// unless the read leaves text out. Normalization rejects a node that lacks a field it needs instead of guessing.
 struct GitHubPayloadComment: Decodable, Equatable, Sendable {
     let id: String
     let url: URL
@@ -47,7 +47,8 @@ struct GitHubPayloadComment: Decodable, Equatable, Sendable {
     }
 }
 
-/// A full review or a lean opinionated review; only full reviews request the summary content fields.
+/// A full review or a lean opinionated review. Only full reviews request the summary fields, without `bodyHTML`
+/// and `bodyText` when the read leaves text out.
 struct GitHubPayloadReview: Decodable, Equatable, Sendable {
     let id: String
     let url: URL
@@ -58,6 +59,14 @@ struct GitHubPayloadReview: Decodable, Equatable, Sendable {
     let bodyText: String?
     let viewerDidAuthor: Bool
     let author: GitHubPayloadUser?
+}
+
+/// The text of one comment or review. Only reviews have a `bodyText`.
+struct GitHubPayloadActivityText: Decodable, Equatable, Sendable {
+    let id: String
+    let updatedAt: String
+    let bodyHTML: String
+    let bodyText: String?
 }
 
 struct GitHubPayloadReviewThread: Decodable, Equatable, Sendable {

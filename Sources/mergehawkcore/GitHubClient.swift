@@ -95,13 +95,17 @@ public final class GitHubClient: CompletePullRequestFetching, SourceCatalogProvi
             guard let self else { throw CancellationError() }
             return try await self.completeGraphQL(query: query, variables: variables, collector: collector, limiter: limiter)
         }, limiter: limiter)
-        let previousPullRequests = previousState?.trusted(for: login)?.dashboard.pullRequests ?? []
+        let trustedPrevious = previousState?.trusted(for: login)
+        let previousPullRequests = trustedPrevious?.dashboard.pullRequests ?? []
         let previousByID = Dictionary(uniqueKeysWithValues: previousPullRequests.map { ($0.id, $0) })
         let knownIdentities = previousPullRequests.map(Self.discoveryIdentity(from:))
 
         let read = try await fetcher.readRefresh(
             login: login,
             known: knownIdentities,
+            savedTextFacts: trustedPrevious?.processedActivityByPullRequestID.values.reduce(into: [:]) { facts, record in
+                facts.merge(record.textFactsByActivityID ?? [:], uniquingKeysWith: { first, _ in first })
+            } ?? [:],
             reusableViewerTeams: reusableViewerTeams
         )
         let viewerTeams = read.viewerTeams
